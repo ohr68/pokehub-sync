@@ -1,19 +1,23 @@
 // PokeHub Sync: sends the saves of the Pokemon games on a 3DS to PokeHub.
 //
-// Step 16b (skeleton): lists the Pokemon games on the console, on the cartridge or installed,
-// and reads the chosen game's save the way Checkpoint does, to show it can. It only reads:
-// nothing here ever writes a save.
+// Lists the Pokemon games on the console, on the cartridge or installed, reads the chosen game's
+// save the way Checkpoint does, and sends it to PokeHub as a backup, signed in by code. It only
+// reads: nothing here ever writes a save.
 
 #include <3ds.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "sync.h"
+
 #define MAX_GAMES 16
 
 typedef struct {
 	u32 titleLow;
 	const char* name;
+	// The game's client in PokeHub: "game-" and the slug it was registered with.
+	const char* clientId;
 	// Whether PokeHub reads this game's saves yet (Gen 7 does; Gen 6 waits on its phase).
 	bool supported;
 	// The size of the game's "main" save file, as a check that the right file was read.
@@ -22,14 +26,14 @@ typedef struct {
 
 // The games' title ids (all start with 00040000), as the console lists them.
 static const PokemonGame POKEMON_GAMES[] = {
-	{ 0x00055D00, "Pokemon X", false, 0x65600 },
-	{ 0x00055E00, "Pokemon Y", false, 0x65600 },
-	{ 0x0011C400, "Pokemon Omega Ruby", false, 0x76000 },
-	{ 0x0011C500, "Pokemon Alpha Sapphire", false, 0x76000 },
-	{ 0x00164800, "Pokemon Sun", true, 0x6BE00 },
-	{ 0x00175E00, "Pokemon Moon", true, 0x6BE00 },
-	{ 0x001B5000, "Pokemon Ultra Sun", true, 0x6CC00 },
-	{ 0x001B5100, "Pokemon Ultra Moon", true, 0x6CC00 },
+	{ 0x00055D00, "Pokemon X", "game-pokemon-x", false, 0x65600 },
+	{ 0x00055E00, "Pokemon Y", "game-pokemon-y", false, 0x65600 },
+	{ 0x0011C400, "Pokemon Omega Ruby", "game-pokemon-omega-ruby", false, 0x76000 },
+	{ 0x0011C500, "Pokemon Alpha Sapphire", "game-pokemon-alpha-sapphire", false, 0x76000 },
+	{ 0x00164800, "Pokemon Sun", "game-pokemon-sun", true, 0x6BE00 },
+	{ 0x00175E00, "Pokemon Moon", "game-pokemon-moon", true, 0x6BE00 },
+	{ 0x001B5000, "Pokemon Ultra Sun", "game-pokemon-ultra-sun", true, 0x6CC00 },
+	{ 0x001B5100, "Pokemon Ultra Moon", "game-pokemon-ultra-moon", true, 0x6CC00 },
 };
 
 #define TITLE_HIGH 0x00040000
@@ -118,7 +122,7 @@ static void drawList(const FoundGame* games, int count, int selected) {
 			games[i].game->supported ? "" : " (soon)");
 	}
 
-	printf("\n\x1b[27;1HUp/Down: choose  A: read save\nSTART: exit");
+	printf("\n\x1b[26;1HUp/Down: choose   A: send to PokeHub\nX: sign this game out\nSTART: exit");
 }
 
 int main(void) {
@@ -143,6 +147,11 @@ int main(void) {
 		printf("Could not open the console's\ntitle list. Run this from the\nHomebrew Launcher with CFW.\n");
 	}
 
+	bool networkReady = servicesReady && syncInit();
+	if (servicesReady) {
+		printf(networkReady ? "PokeHub: %s\n" : "Could not start the network.\n", syncServer());
+	}
+
 	int selected = 0;
 	consoleSelect(&top);
 	drawList(games, count, selected);
@@ -158,23 +167,40 @@ int main(void) {
 			drawList(games, count, selected);
 		}
 
+		if (count > 0 && (down & KEY_X)) {
+			const FoundGame* found = &games[selected];
+			syncSignOut(found->game->clientId);
+			consoleSelect(&bottom);
+			consoleClear();
+			printf("%s\n\nSigned out. The next send asks\nfor a new code.\n", found->game->name);
+			consoleSelect(&top);
+		}
+
 		if (count > 0 && (down & KEY_A)) {
 			const FoundGame* found = &games[selected];
-			u8* save = NULL;
-			Result error = 0;
-			u32 size = readSave(found, &save, &error);
-
 			consoleSelect(&bottom);
 			consoleClear();
 			printf("%s\n\n", found->game->name);
-			if (size == 0) {
-				printf("Could not read the save\n(error 0x%08lX).\n", error);
+
+			if (!found->game->supported) {
+				printf("PokeHub doesn't read this\ngame's saves yet.\n");
+			} else if (!networkReady) {
+				printf("The network isn't on.\n");
 			} else {
-				printf("Save read: %lu bytes", size);
-				printf(size == found->game->saveSize ? " (the expected size).\n" : "\n(expected %lu bytes!)\n", found->game->saveSize);
-				printf(found->game->supported ? "\nPokeHub reads this game.\n" : "\nPokeHub doesn't read this\ngame yet.\n");
+				u8* save = NULL;
+				Result error = 0;
+				u32 size = readSave(found, &save, &error);
+
+				if (size == 0) {
+					printf("Could not read the save\n(error 0x%08lX).\n", error);
+				} else if (size != found->game->saveSize) {
+					printf("The save has %lu bytes, not the\nexpected %lu: not sent.\n", size, found->game->saveSize);
+				} else if (syncSave(found->game->clientId, save, size) == SYNC_CANCELLED) {
+					consoleClear();
+					printf("%s\n\nCancelled.\n", found->game->name);
+				}
+				free(save);
 			}
-			free(save);
 			consoleSelect(&top);
 		}
 
@@ -183,6 +209,7 @@ int main(void) {
 		gspWaitForVBlank();
 	}
 
+	if (networkReady) syncExit();
 	if (servicesReady) {
 		fsExit();
 		amExit();
