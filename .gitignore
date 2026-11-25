@@ -1,0 +1,14 @@
+# Build output
+build/
+*.3dsx
+*.smdh
+*.elf
+*.cia
+# Never commit saves, ROMs, keys or tokens
+main
+*.sav
+*.3ds
+*.cci
+*.cxi
+*.bin
+token*

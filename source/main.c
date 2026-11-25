@@ -1,0 +1,192 @@
+// PokeHub Sync: sends the saves of the Pokemon games on a 3DS to PokeHub.
+//
+// Step 16b (skeleton): lists the Pokemon games on the console, on the cartridge or installed,
+// and reads the chosen game's save the way Checkpoint does, to show it can. It only reads:
+// nothing here ever writes a save.
+
+#include <3ds.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAX_GAMES 16
+
+typedef struct {
+	u32 titleLow;
+	const char* name;
+	// Whether PokeHub reads this game's saves yet (Gen 7 does; Gen 6 waits on its phase).
+	bool supported;
+	// The size of the game's "main" save file, as a check that the right file was read.
+	u32 saveSize;
+} PokemonGame;
+
+// The games' title ids (all start with 00040000), as the console lists them.
+static const PokemonGame POKEMON_GAMES[] = {
+	{ 0x00055D00, "Pokemon X", false, 0x65600 },
+	{ 0x00055E00, "Pokemon Y", false, 0x65600 },
+	{ 0x0011C400, "Pokemon Omega Ruby", false, 0x76000 },
+	{ 0x0011C500, "Pokemon Alpha Sapphire", false, 0x76000 },
+	{ 0x00164800, "Pokemon Sun", true, 0x6BE00 },
+	{ 0x00175E00, "Pokemon Moon", true, 0x6BE00 },
+	{ 0x001B5000, "Pokemon Ultra Sun", true, 0x6CC00 },
+	{ 0x001B5100, "Pokemon Ultra Moon", true, 0x6CC00 },
+};
+
+#define TITLE_HIGH 0x00040000
+
+typedef struct {
+	const PokemonGame* game;
+	FS_MediaType media;
+} FoundGame;
+
+static const PokemonGame* findPokemonGame(u64 titleId) {
+	if ((u32)(titleId >> 32) != TITLE_HIGH) return NULL;
+
+	for (size_t i = 0; i < sizeof(POKEMON_GAMES) / sizeof(POKEMON_GAMES[0]); i++) {
+		if (POKEMON_GAMES[i].titleLow == (u32)titleId) return &POKEMON_GAMES[i];
+	}
+	return NULL;
+}
+
+// The Pokemon games on one medium (the cartridge slot or the SD card).
+static int listGames(FS_MediaType media, FoundGame* found, int count) {
+	u32 titleCount = 0;
+	if (R_FAILED(AM_GetTitleCount(media, &titleCount)) || titleCount == 0) return count;
+
+	u64* titles = malloc(titleCount * sizeof(u64));
+	if (!titles) return count;
+
+	u32 read = 0;
+	if (R_SUCCEEDED(AM_GetTitleList(&read, media, titleCount, titles))) {
+		for (u32 i = 0; i < read && count < MAX_GAMES; i++) {
+			const PokemonGame* game = findPokemonGame(titles[i]);
+			if (game) found[count++] = (FoundGame){ game, media };
+		}
+	}
+
+	free(titles);
+	return count;
+}
+
+// Reads the game's "main" save file into a new buffer. Returns its size, or 0 on failure
+// (with the reason in `error`).
+static u32 readSave(const FoundGame* found, u8** out, Result* error) {
+	u32 path[3] = { found->media, found->game->titleLow, TITLE_HIGH };
+	FS_Archive archive;
+	Handle file;
+	u64 size = 0;
+	u32 read = 0;
+
+	*out = NULL;
+	*error = FSUSER_OpenArchive(&archive, ARCHIVE_USER_SAVEDATA, (FS_Path){ PATH_BINARY, sizeof(path), path });
+	if (R_FAILED(*error)) return 0;
+
+	*error = FSUSER_OpenFile(&file, archive, fsMakePath(PATH_ASCII, "/main"), FS_OPEN_READ, 0);
+	if (R_SUCCEEDED(*error)) {
+		*error = FSFILE_GetSize(file, &size);
+
+		if (R_SUCCEEDED(*error) && size > 0 && size <= 0x100000) {
+			*out = malloc((size_t)size);
+			if (*out) *error = FSFILE_Read(file, &read, 0, *out, (u32)size);
+		}
+		FSFILE_Close(file);
+	}
+
+	FSUSER_CloseArchive(archive);
+
+	if (R_FAILED(*error) || read != size) {
+		free(*out);
+		*out = NULL;
+		return 0;
+	}
+	return read;
+}
+
+static void drawList(const FoundGame* games, int count, int selected) {
+	consoleClear();
+	printf("\x1b[1;1HPokeHub Sync\n\n");
+
+	if (count == 0) {
+		printf("No Pokemon 3DS game found\n(cartridge or installed).\n");
+	}
+
+	for (int i = 0; i < count; i++) {
+		printf("%s %-24s %s%s\n",
+			i == selected ? ">" : " ",
+			games[i].game->name,
+			games[i].media == MEDIATYPE_GAME_CARD ? "[cart]" : "[SD]",
+			games[i].game->supported ? "" : " (soon)");
+	}
+
+	printf("\n\x1b[27;1HUp/Down: choose  A: read save\nSTART: exit");
+}
+
+int main(void) {
+	gfxInitDefault();
+	// Each screen keeps its own console. (consoleGetDefault() is libctru's blank template,
+	// with no screen behind it: printing to it crashes.)
+	PrintConsole top, bottom;
+	consoleInit(GFX_TOP, &top);
+	consoleInit(GFX_BOTTOM, &bottom);
+	consoleSelect(&bottom);
+	printf("Starting...\n");
+
+	FoundGame games[MAX_GAMES];
+	int count = 0;
+	bool servicesReady = R_SUCCEEDED(amInit()) && R_SUCCEEDED(fsInit());
+
+	if (servicesReady) {
+		count = listGames(MEDIATYPE_GAME_CARD, games, count);
+		count = listGames(MEDIATYPE_SD, games, count);
+		printf("Found %d Pokemon game(s).\n", count);
+	} else {
+		printf("Could not open the console's\ntitle list. Run this from the\nHomebrew Launcher with CFW.\n");
+	}
+
+	int selected = 0;
+	consoleSelect(&top);
+	drawList(games, count, selected);
+
+	while (aptMainLoop()) {
+		hidScanInput();
+		u32 down = hidKeysDown();
+
+		if (down & KEY_START) break;
+
+		if (count > 0 && (down & (KEY_DOWN | KEY_UP))) {
+			selected = (selected + (down & KEY_DOWN ? 1 : count - 1)) % count;
+			drawList(games, count, selected);
+		}
+
+		if (count > 0 && (down & KEY_A)) {
+			const FoundGame* found = &games[selected];
+			u8* save = NULL;
+			Result error = 0;
+			u32 size = readSave(found, &save, &error);
+
+			consoleSelect(&bottom);
+			consoleClear();
+			printf("%s\n\n", found->game->name);
+			if (size == 0) {
+				printf("Could not read the save\n(error 0x%08lX).\n", error);
+			} else {
+				printf("Save read: %lu bytes", size);
+				printf(size == found->game->saveSize ? " (the expected size).\n" : "\n(expected %lu bytes!)\n", found->game->saveSize);
+				printf(found->game->supported ? "\nPokeHub reads this game.\n" : "\nPokeHub doesn't read this\ngame yet.\n");
+			}
+			free(save);
+			consoleSelect(&top);
+		}
+
+		gfxFlushBuffers();
+		gfxSwapBuffers();
+		gspWaitForVBlank();
+	}
+
+	if (servicesReady) {
+		fsExit();
+		amExit();
+	}
+	gfxExit();
+	return 0;
+}
