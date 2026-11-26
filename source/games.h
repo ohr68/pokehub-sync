@@ -8,6 +8,7 @@
 #define MAX_GAMES 16
 
 typedef struct {
+	// The 3DS game's title id (its low half); 0 for a GBA game, found by its name instead.
 	u32 titleLow;
 	const char* name;
 	// The game's client in PokeHub: "game-" and the slug it was registered with.
@@ -15,12 +16,20 @@ typedef struct {
 	// Whether PokeHub reads this game's saves yet (X, Y and Gen 7 do; Omega Ruby and Alpha
 	// Sapphire wait on their phase).
 	bool supported;
-	// The size of the game's "main" save file, as a check that the right file was read.
+	// The size of the game's save, as a check that the right file was read.
 	u32 saveSize;
+	// A GBA game, installed as a Virtual Console title: injected titles get any title id, so
+	// it's recognised by words in its banner's name, lowercase, separated by "|".
+	bool gba;
+	const char* names;
+	// A native 3DS port of a GBA game (Twin Embers, Emerald 3DS): it keeps the GBA save as a
+	// file on the SD card instead of in a save archive.
+	const char* sdSavePath;
 } PokemonGame;
 
 typedef struct {
 	const PokemonGame* game;
+	u64 titleId;
 	FS_MediaType media;
 	// The game's own icon, from its banner; `hasIcon` is false when it couldn't be read.
 	C2D_Image icon;
@@ -32,6 +41,11 @@ int findGames(FoundGame* found);
 
 void freeGames(FoundGame* found, int count);
 
-// Reads the game's "main" save file into a new buffer. Returns its size, or 0 on failure (with
-// the reason in `error`).
+// The banner names of GBA Virtual Console titles that weren't recognised as a Pokémon game,
+// separated by commas; empty when there were none.
+const char* unknownGbaTitles(void);
+
+// Reads the game's save (the "main" file, a port's file on the SD card, or a VC title's current
+// slot) into a new buffer.
+// Returns its size, or 0 on failure (with the reason in `error`).
 u32 readSave(const FoundGame* found, u8** out, Result* error);

@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "agb.h"
 #include "games.h"
 #include "status.h"
 #include "sync.h"
@@ -68,7 +69,9 @@ static SyncStatus sendGame(int index, bool allowSignIn) {
 	u32 size = readSave(found, &save, &error);
 	SyncStatus status = SYNC_FAILED;
 
-	if (size == 0) {
+	if (size == 0 && found->game->gba && error == 0) {
+		snprintf(result, sizeof(result), "No save found: play the game, save once, then come back.");
+	} else if (size == 0) {
 		snprintf(result, sizeof(result), "Could not read the save (error 0x%08lX).", error);
 	} else if (size != found->game->saveSize) {
 		snprintf(result, sizeof(result), "The save has %lu bytes, not the expected %lu: not sent.", size, found->game->saveSize);
@@ -218,6 +221,8 @@ int main(void) {
 	gfxInitDefault();
 	bool drawing = uiInit();
 	bool servicesReady = R_SUCCEEDED(amInit()) && R_SUCCEEDED(fsInit());
+	// For GBA Virtual Console saves; without it, those games just aren't listed.
+	bool agbReady = servicesReady && agbInit();
 
 	static FoundGame games[MAX_GAMES];
 	state.games = games;
@@ -229,6 +234,10 @@ int main(void) {
 
 	if (!servicesReady) {
 		finish(PANEL_FAILED, "Could not open the console's title list. Run this from the Homebrew Launcher, with custom firmware.");
+	} else if (!agbReady) {
+		finish(PANEL_IDLE, "Could not open the file system's PxiFS0 session: GBA Virtual Console saves can't be read.");
+	} else if (unknownGbaTitles()[0]) {
+		finish(PANEL_IDLE, "GBA games not recognised as Pokémon: %s.", unknownGbaTitles());
 	}
 
 	while (drawing && aptMainLoop()) {
@@ -264,6 +273,7 @@ int main(void) {
 	statusFree();
 	if (state.networkReady) syncExit();
 	freeGames(games, state.count);
+	if (agbReady) agbExit();
 	if (servicesReady) {
 		fsExit();
 		amExit();
