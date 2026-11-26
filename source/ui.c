@@ -601,6 +601,97 @@ static void drawShopBottom(const UiState* state) {
 	drawHints(GLYPH_DPAD " Choose   " GLYPH_A " Buy   " GLYPH_B " Back");
 }
 
+// ---- Result --------------------------------------------------------------------------------
+
+#define CHANGE_TOP (HEADER_HEIGHT + 34)
+#define CHANGE_HEIGHT 34
+#define OK_Y 150
+#define OK_X 60
+#define OK_WIDTH 200
+
+static const char* changeLabel(ChangeKind kind, u32* color) {
+	switch (kind) {
+		case CHANGE_IN:
+			*color = COLOR_GREEN;
+			return "Came in";
+		case CHANGE_OUT:
+			*color = C2D_Color32(0x60, 0xA5, 0xFA, 0xFF);
+			return "To the hub";
+		case CHANGE_BAG:
+			*color = COLOR_GREEN;
+			return "Into the bag";
+		default:
+			*color = COLOR_AMBER;
+			return "Still waiting";
+	}
+}
+
+// A row per change: its picture, name, where it went, and a label.
+static void drawResultTop(const UiState* state) {
+	char title[64];
+	snprintf(title, sizeof(title), "%s", selectedGame(state)->game->name);
+	drawText(title, 12, HEADER_HEIGHT + 8, 0.55f, COLOR_MUTED, 0, 0);
+
+	for (int row = 0; row < CHANGE_ROWS_SHOWN; row++) {
+		int i = state->changeScroll + row;
+		if (i >= state->changeCount) break;
+
+		const SyncChange* change = &state->changes[i];
+		float y = CHANGE_TOP + row * CHANGE_HEIGHT;
+		drawRect(8, y, TOP_WIDTH - 16, CHANGE_HEIGHT - 3, COLOR_CARD);
+
+		const Sprite* sprite = &state->changeSprites[i];
+		if (sprite->loaded) {
+			// Pokémon are 96×96, items 30×30: both shown about 30 high.
+			float scale = sprite->area.height > 40 ? 0.32f : 1.0f;
+			float side = sprite->area.height * scale;
+			C2D_DrawImageAt(sprite->image, 14 + (32 - side) / 2, y + (CHANGE_HEIGHT - 3 - side) / 2, 0.5f, NULL, scale, scale);
+		}
+
+		drawText(change->name, 52, y + 3, 0.5f, change->isShiny ? COLOR_AMBER : COLOR_WHITE, 0, 0);
+		drawText(change->detail, 52, y + 17, 0.38f, COLOR_MUTED, 0, 0);
+
+		u32 color;
+		const char* label = changeLabel(change->kind, &color);
+		drawText(label, TOP_WIDTH - 16, y + 9, 0.45f, color, C2D_AlignRight, 0);
+	}
+
+	if (state->changeCount > CHANGE_ROWS_SHOWN) {
+		char more[32];
+		snprintf(more, sizeof(more), "%d of %d", state->changeScroll + 1, state->changeCount);
+		drawText(more, TOP_WIDTH - 12, HEADER_HEIGHT + 10, 0.42f, COLOR_MUTED, C2D_AlignRight, 0);
+	}
+}
+
+static void drawResultBottom(const UiState* state) {
+	int in = 0, out = 0, bag = 0, waiting = 0;
+	for (int i = 0; i < state->changeCount; i++) {
+		ChangeKind kind = state->changes[i].kind;
+		in += kind == CHANGE_IN;
+		out += kind == CHANGE_OUT;
+		bag += kind == CHANGE_BAG;
+		waiting += kind == CHANGE_WAITING;
+	}
+
+	bool wrote = in + out + bag > 0;
+	drawText(wrote ? "Done" : "Nothing changed", BOTTOM_WIDTH / 2, CONTENT_TOP + 8, 1.0f, wrote ? COLOR_GREEN : COLOR_AMBER, C2D_AlignCenter, 0);
+
+	char summary[128];
+	size_t used = 0;
+	summary[0] = '\0';
+	if (in) used += snprintf(summary + used, sizeof(summary) - used, "%d came in", in);
+	if (out) used += snprintf(summary + used, sizeof(summary) - used, "%s%d to the hub", used ? " · " : "", out);
+	if (bag) used += snprintf(summary + used, sizeof(summary) - used, "%s%d into the bag", used ? " · " : "", bag);
+	if (waiting) used += snprintf(summary + used, sizeof(summary) - used, "%s%d still waiting", used ? " · " : "", waiting);
+	drawText(summary, BOTTOM_WIDTH / 2, CONTENT_TOP + 50, 0.5f, COLOR_WHITE, C2D_AlignCenter, 0);
+	if (wrote) {
+		drawText("The old save is backed up on the SD card.", BOTTOM_WIDTH / 2, CONTENT_TOP + 74, 0.42f, COLOR_MUTED, C2D_AlignCenter, 0);
+	}
+
+	drawButton("OK", GLYPH_A, OK_X, OK_Y, OK_WIDTH, BUTTON_HEIGHT, COLOR_RED, true);
+	drawHints(state->changeCount > CHANGE_ROWS_SHOWN ? GLYPH_A " OK   " GLYPH_DPAD " Scroll" : GLYPH_A " OK");
+}
+
 // ---- Frame ---------------------------------------------------------------------------------
 
 void uiDraw(const UiState* state) {
@@ -611,8 +702,11 @@ void uiDraw(const UiState* state) {
 	C2D_SceneBegin(top);
 	drawHeader(state);
 	bool signingIn = state->panel == PANEL_BUSY && state->signIn;
+	bool result = state->panel == PANEL_RESULT;
 	if (signingIn) {
 		drawSignInTop(state->signIn);
+	} else if (result) {
+		drawResultTop(state);
 	} else if (state->tab == TAB_BOXES && state->count > 0) {
 		drawBoxesTop(state);
 	} else if (state->tab == TAB_SHOP && state->count > 0) {
@@ -625,6 +719,9 @@ void uiDraw(const UiState* state) {
 	C2D_SceneBegin(bottom);
 	if (signingIn) {
 		drawSignInBottom(state->signIn);
+	} else if (result) {
+		drawTabs(state);
+		drawResultBottom(state);
 	} else {
 		drawTabs(state);
 		if (state->tab == TAB_BOXES && state->count > 0) {
@@ -643,6 +740,11 @@ void uiDraw(const UiState* state) {
 
 UiHit uiHitAt(const UiState* state, touchPosition touch) {
 	UiHit hit = { HIT_NONE, 0 };
+
+	if (state->panel == PANEL_RESULT) {
+		if (inside(touch, OK_X, OK_Y, OK_WIDTH, BUTTON_HEIGHT)) hit.kind = HIT_OK;
+		return hit;
+	}
 
 	if (touch.py < TABS_HEIGHT) {
 		hit.kind = HIT_TAB;

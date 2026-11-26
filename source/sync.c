@@ -581,6 +581,43 @@ SyncStatus syncReadBoxes(const char* clientId, const u8* save, u32 size, bool al
 	return SYNC_OK;
 }
 
+static bool fetchItemSprite(const char* name, char* file, size_t size);
+
+// Each change in one of the answer's lists, with its picture fetched.
+static void addChanges(SyncEdit* edit, json_t* list, ChangeKind kind) {
+	size_t i;
+	json_t* entry;
+	json_array_foreach(list, i, entry) {
+		if (edit->changeCount >= MAX_CHANGES) return;
+		SyncChange* change = &edit->changes[edit->changeCount++];
+		*change = (SyncChange){ .kind = kind };
+		const char* name = text(entry, "name") ? text(entry, "name") : "?";
+		snprintf(change->name, sizeof(change->name), "%s", name);
+		change->isShiny = json_is_true(json_object_get(entry, "isShiny"));
+
+		int quantity = (int)json_integer_value(json_object_get(entry, "quantity"));
+		const char* reason = text(entry, "reason");
+		if (kind == CHANGE_IN) {
+			snprintf(change->detail, sizeof(change->detail), "Box %d, slot %d",
+				(int)json_integer_value(json_object_get(entry, "box")), (int)json_integer_value(json_object_get(entry, "slot")));
+		} else if (kind == CHANGE_OUT) {
+			snprintf(change->detail, sizeof(change->detail), "Now in your hub");
+		} else if (kind == CHANGE_BAG) {
+			snprintf(change->detail, sizeof(change->detail), "x%d in the bag", quantity > 0 ? quantity : 1);
+		} else {
+			snprintf(change->detail, sizeof(change->detail), "%s", reason ? reason : "Still waiting.");
+		}
+
+		int speciesId = (int)json_integer_value(json_object_get(entry, "speciesId"));
+		bool isItem = json_object_get(entry, "purchaseId") != NULL;
+		if (isItem) {
+			fetchItemSprite(name, change->spritePath, sizeof(change->spritePath));
+		} else if (speciesId > 0) {
+			syncFetchPokemonSprite(speciesId, change->isShiny, change->spritePath, sizeof(change->spritePath));
+		}
+	}
+}
+
 SyncStatus syncEdit(const char* clientId, const u8* save, u32 size, bool allowSignIn, const char* withdraw, SyncEdit* edit) {
 	*edit = (SyncEdit){ 0 };
 
@@ -606,6 +643,13 @@ SyncStatus syncEdit(const char* clientId, const u8* save, u32 size, bool allowSi
 	edit->items = (int)json_array_size(items);
 	describeItems(items, edit->itemsText, sizeof(edit->itemsText));
 	snprintf(edit->editId, sizeof(edit->editId), "%s", text(answer, "editId") ? text(answer, "editId") : "");
+
+	report("Getting the pictures...");
+	addChanges(edit, delivered, CHANGE_IN);
+	addChanges(edit, withdrawn, CHANGE_OUT);
+	addChanges(edit, items, CHANGE_BAG);
+	addChanges(edit, notDelivered, CHANGE_WAITING);
+	addChanges(edit, json_object_get(answer, "itemsLeft"), CHANGE_WAITING);
 
 	const char* content = text(answer, "content");
 	if (edit->changed) {
@@ -766,6 +810,21 @@ bool syncFetchPokemonSprite(int speciesId, bool isShiny, char* file, size_t size
 
 	char path[96];
 	snprintf(path, sizeof(path), "pokedex/species/%d/sprite%s", speciesId, isShiny ? "?shiny=true" : "");
+	mkdir(SPRITE_DIR, 0777);
+	if (download(path, file)) return true;
+	file[0] = '\0';
+	return false;
+}
+
+static bool fetchItemSprite(const char* name, char* file, size_t size) {
+	char slug[48], path[96];
+	itemSlug(name, slug, sizeof(slug));
+	snprintf(file, size, SPRITE_DIR "/item-%s.png", slug);
+
+	struct stat info;
+	if (stat(file, &info) == 0 && info.st_size > 0) return true;
+
+	snprintf(path, sizeof(path), "pokedex/species/items/%s/sprite", slug);
 	mkdir(SPRITE_DIR, 0777);
 	if (download(path, file)) return true;
 	file[0] = '\0';

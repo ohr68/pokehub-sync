@@ -58,6 +58,11 @@ static long boughtBalance;
 
 // Whether the last edit changed the game's save (something came in or went out).
 static bool lastEditWrote;
+
+// The result screen: what the last send changed, and the pictures for its rows.
+static SyncChange changes[MAX_CHANGES];
+static int changeCount;
+static Sprite changeSprites[MAX_CHANGES];
 // Whether the last Boxes job got the boxes from PokeHub.
 static bool boxesRead;
 
@@ -104,6 +109,9 @@ static SyncStatus editGame(const FoundGame* found, const u8* save, u32 size, boo
 	}
 
 	if (!edit.changed) {
+		// Ones that couldn't go in are still worth a row each.
+		memcpy(changes, edit.changes, sizeof(changes));
+		changeCount = edit.changeCount;
 		snprintf(result, sizeof(result), "Sent. Nothing was waiting for this game.%s",
 			edit.notDelivered ? " Some Pokémon can't go in: see them in PokeHub." : "");
 		statusRecord(clientId, SENT_NEW);
@@ -126,6 +134,8 @@ static SyncStatus editGame(const FoundGame* found, const u8* save, u32 size, boo
 	switch (written) {
 		case WRITE_OK: {
 			lastEditWrote = true;
+			memcpy(changes, edit.changes, sizeof(changes));
+			changeCount = edit.changeCount;
 			size_t used = snprintf(result, sizeof(result), "Done.");
 			if (edit.withdrawn) used += snprintf(result + used, sizeof(result) - used, " To the hub: %s.", edit.withdrawnText);
 			if (edit.delivered) used += snprintf(result + used, sizeof(result) - used, " Into the PC: %s.", edit.deliveredText);
@@ -322,6 +332,7 @@ static void startJob(JobKind kind) {
 
 	syncResetCancel();
 	job.quiet = kind == JOB_WAITING;
+	if (!job.quiet) changeCount = 0;
 	if (!job.quiet) syncSetMessage("Starting...");
 	job.kind = kind;
 	job.current = state.selected;
@@ -457,6 +468,39 @@ static void followJob(void) {
 			break;
 		default:
 			break;
+	}
+
+	// A send or a move that changed something gets the result screen.
+	bool opening = finished == JOB_BOXES && !lastEditWrote;
+	if (changeCount > 0 && (job.outcome == PANEL_DONE || job.outcome == PANEL_IDLE) && finished != JOB_SEND_ALL && !opening) {
+		for (int i = 0; i < MAX_CHANGES; i++) spriteFree(&changeSprites[i]);
+		state.changes = changes;
+		state.changeSprites = changeSprites;
+		state.changeCount = changeCount;
+		state.changeScroll = 0;
+		state.panel = PANEL_RESULT;
+	}
+}
+
+// Decodes one row's picture per frame on the result screen.
+static void loadChangeSprites(void) {
+	if (state.panel != PANEL_RESULT) return;
+	for (int i = 0; i < changeCount; i++) {
+		if (changeSprites[i].loaded || !changes[i].spritePath[0]) continue;
+		if (!spriteLoad(&changeSprites[i], changes[i].spritePath)) changes[i].spritePath[0] = '\0';
+		return;
+	}
+}
+
+// OK (or B) closes the result screen; the D-pad scrolls it.
+static void useResult(u32 down, UiHit hit) {
+	if ((down & KEY_DOWN) && state.changeScroll + CHANGE_ROWS_SHOWN < state.changeCount) state.changeScroll++;
+	if ((down & KEY_UP) && state.changeScroll > 0) state.changeScroll--;
+
+	if ((down & (KEY_A | KEY_B)) || hit.kind == HIT_OK) {
+		for (int i = 0; i < MAX_CHANGES; i++) spriteFree(&changeSprites[i]);
+		state.panel = PANEL_IDLE;
+		state.message = NULL;
 	}
 }
 
@@ -645,6 +689,12 @@ int main(void) {
 				hidTouchRead(&touch);
 				hit = uiHitAt(&state, touch);
 			}
+			if (state.panel == PANEL_RESULT) {
+				loadChangeSprites();
+				useResult(down, hit);
+				uiDraw(&state);
+				continue;
+			}
 			if (down || hit.kind != HIT_NONE) clearResult();
 
 			if (hit.kind == HIT_TAB && hit.index != (int)state.tab) {
@@ -671,6 +721,7 @@ int main(void) {
 	stopJob();
 	freeShop();
 	freeBoxSprites();
+	for (int i = 0; i < MAX_CHANGES; i++) spriteFree(&changeSprites[i]);
 	statusFree();
 	if (state.networkReady) syncExit();
 	freeGames(games, state.count);

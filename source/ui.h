@@ -30,6 +30,8 @@ typedef enum {
 	PANEL_FAILED,
 	// The question before buying.
 	PANEL_CONFIRM,
+	// What a send or a move changed, a row each, until OK.
+	PANEL_RESULT,
 } Panel;
 
 typedef struct {
@@ -64,6 +66,12 @@ typedef struct {
 	int box;
 	int cursor;
 
+	// Result screen: the changes, their pictures, and the first row shown.
+	const SyncChange* changes;
+	const Sprite* changeSprites;
+	int changeCount;
+	int changeScroll;
+
 	// Shop: its offers and their pictures (once read), the one chosen, and whether the game it
 	// was opened from can take items.
 	const ShopData* shop;
@@ -89,7 +97,12 @@ typedef enum {
 	HIT_OFFER,
 	HIT_BUY,
 	HIT_CANCEL,
+	// Result screen: OK.
+	HIT_OK,
 } HitKind;
+
+// Rows the result screen shows at once.
+#define CHANGE_ROWS_SHOWN 5
 
 typedef struct {
 	HitKind kind;

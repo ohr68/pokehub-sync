@@ -34,6 +34,26 @@ const char* syncServer(void);
 // PokeHub didn't have this save yet.
 SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, bool* isNew);
 
+// One thing a send changed, for the result screen.
+typedef enum {
+	CHANGE_IN,      // a Pokémon came into the PC
+	CHANGE_OUT,     // a Pokémon left for the hub
+	CHANGE_BAG,     // an item went into the bag
+	CHANGE_WAITING, // it couldn't go in, and keeps waiting
+} ChangeKind;
+
+typedef struct {
+	ChangeKind kind;
+	char name[32];
+	// Box and slot, quantity, or why it keeps waiting.
+	char detail[96];
+	bool isShiny;
+	// Its picture on the SD card, or empty.
+	char spritePath[96];
+} SyncChange;
+
+#define MAX_CHANGES 16
+
 // What PokeHub did to a save sent with syncEdit().
 typedef struct {
 	// Whether PokeHub changed the save; `content` (malloc'd, `size` bytes) is then the save to
@@ -56,6 +76,9 @@ typedef struct {
 	char itemsText[160];
 	// The edit, to report with syncUndoEdit() if the save can't be written.
 	char editId[40];
+	// Every change, in order: what came in, what left, what went into the bag, what didn't fit.
+	SyncChange changes[MAX_CHANGES];
+	int changeCount;
 } SyncEdit;
 
 // The save PokeHub edited couldn't be written: everything it moved goes back right away.
