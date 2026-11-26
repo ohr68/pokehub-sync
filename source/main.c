@@ -17,24 +17,30 @@
 
 static UiState state;
 static char result[320];
-// Set when B is pressed during a send, so Send all stops before the next game.
-static bool cancelRequested;
+
+// The send under way, on a worker thread so the screens keep drawing. The worker only reads the
+// game list and writes `job`; the drawing thread reads `job.current` while it runs, and the rest
+// once it's joined.
+typedef enum { JOB_NONE, JOB_SEND, JOB_SEND_ALL } JobKind;
+
+static struct {
+	JobKind kind;
+	Thread thread;
+	volatile bool running;
+	// The game being sent.
+	volatile int current;
+	Panel outcome;
+} job;
+
+// What the screens show while it runs, copied from the worker each frame.
+static char liveMessage[256];
+static SyncSignInCode liveSignIn;
 
 static void refresh(void) {
 	for (int i = 0; i < state.count; i++) {
 		state.signedIn[i] = syncIsSignedIn(state.games[i].game->clientId);
 		state.status[i] = statusOf(state.games[i].game->clientId);
 	}
-}
-
-// Drawn while a send is under way: its progress, or the code to approve. B cancels.
-static bool onSyncFrame(void) {
-	hidScanInput();
-	if (hidKeysDown() & KEY_B) cancelRequested = true;
-	state.message = syncMessage();
-	state.signIn = syncPendingSignIn();
-	uiDraw(&state);
-	return cancelRequested;
 }
 
 static void finish(Panel panel, const char* format, ...) {
@@ -48,15 +54,14 @@ static void finish(Panel panel, const char* format, ...) {
 	state.signIn = NULL;
 }
 
+// ---- On the worker thread ------------------------------------------------------------------
+
 // Reads one game's save and sends it, recording how it went. Leaves the outcome in `result`.
 static SyncStatus sendGame(int index, bool allowSignIn) {
 	const FoundGame* found = &state.games[index];
 	const char* clientId = found->game->clientId;
-
-	state.panel = PANEL_BUSY;
-	state.message = "Reading the save...";
-	state.signIn = NULL;
-	uiDraw(&state);
+	job.current = index;
+	syncSetMessage("Reading the save...");
 
 	u8* save = NULL;
 	Result error = 0;
@@ -69,63 +74,120 @@ static SyncStatus sendGame(int index, bool allowSignIn) {
 		snprintf(result, sizeof(result), "The save has %lu bytes, not the expected %lu: not sent.", size, found->game->saveSize);
 	} else {
 		bool isNew = false;
-		status = syncSave(clientId, save, size, allowSignIn, onSyncFrame, &isNew);
-		snprintf(result, sizeof(result), "%s", syncMessage());
+		status = syncSave(clientId, save, size, allowSignIn, &isNew);
+		syncCopyMessage(result, sizeof(result));
 		if (status == SYNC_OK) statusRecord(clientId, isNew ? SENT_NEW : SENT_SAME);
 	}
 	if (status == SYNC_FAILED) statusRecord(clientId, SENT_FAILED);
 
 	free(save);
-	refresh();
 	return status;
 }
 
-static void sendSelected(void) {
-	const FoundGame* found = &state.games[state.selected];
-	if (!found->game->supported || !state.networkReady) return;
-
-	cancelRequested = false;
-	SyncStatus status = sendGame(state.selected, true);
-	finish(status == SYNC_OK ? PANEL_DONE : status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED, "%s", result);
+static void appendName(char* list, size_t size, const PokemonGame* game) {
+	size_t used = strlen(list);
+	snprintf(list + used, size - used, "%s%s", used ? ", " : "", game->name + strlen("Pokémon "));
 }
 
 // Every supported game this console is signed in to, one after another. Games without a sign-in
 // are listed rather than asking for several codes in a row.
-static void sendAll(void) {
-	if (!state.networkReady) return;
-
+static Panel sendAll(void) {
 	int sent = 0, failed = 0, tried = 0;
 	char needSignIn[160] = "";
-	cancelRequested = false;
 
-	for (int i = 0; i < state.count && !cancelRequested; i++) {
+	for (int i = 0; i < state.count && !syncCancelled(); i++) {
 		const PokemonGame* game = state.games[i].game;
 		if (!game->supported) continue;
 
 		if (!state.signedIn[i]) {
-			snprintf(needSignIn + strlen(needSignIn), sizeof(needSignIn) - strlen(needSignIn), "%s%s",
-				needSignIn[0] ? ", " : "", game->name + strlen("Pokémon "));
+			appendName(needSignIn, sizeof(needSignIn), game);
 			continue;
 		}
 
-		state.selected = i;
 		tried++;
 		SyncStatus status = sendGame(i, false);
 		if (status == SYNC_OK) sent++;
-		else if (status == SYNC_NEEDS_SIGN_IN) {
-			snprintf(needSignIn + strlen(needSignIn), sizeof(needSignIn) - strlen(needSignIn), "%s%s",
-				needSignIn[0] ? ", " : "", game->name + strlen("Pokémon "));
-		} else if (status == SYNC_FAILED) failed++;
+		else if (status == SYNC_NEEDS_SIGN_IN) appendName(needSignIn, sizeof(needSignIn), game);
+		else if (status == SYNC_FAILED) failed++;
 	}
 
-	if (cancelRequested) {
-		finish(PANEL_IDLE, "Cancelled after %d of %d.", sent, tried);
-		return;
+	if (syncCancelled()) {
+		snprintf(result, sizeof(result), "Cancelled after %d of %d.", sent, tried);
+		return PANEL_IDLE;
 	}
-	finish(failed > 0 ? PANEL_FAILED : PANEL_DONE, "Sent %d of %d.%s%s%s%s",
+	snprintf(result, sizeof(result), "Sent %d of %d.%s%s%s%s",
 		sent, tried,
 		failed > 0 ? " Some failed: see their cards." : "",
 		needSignIn[0] ? " Needs a sign-in: " : "", needSignIn, needSignIn[0] ? "." : "");
+	return failed > 0 ? PANEL_FAILED : PANEL_DONE;
+}
+
+static void runJob(void* argument) {
+	(void)argument;
+
+	if (job.kind == JOB_SEND) {
+		SyncStatus status = sendGame(job.current, true);
+		job.outcome = status == SYNC_OK ? PANEL_DONE : status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED;
+	} else {
+		job.outcome = sendAll();
+	}
+
+	job.running = false;
+}
+
+// ---- On the drawing thread -----------------------------------------------------------------
+
+static void startJob(JobKind kind) {
+	if (job.kind != JOB_NONE || !state.networkReady) return;
+
+	syncResetCancel();
+	syncSetMessage("Starting...");
+	job.kind = kind;
+	job.current = state.selected;
+	job.running = true;
+
+	// Just below this thread's priority, so drawing comes first.
+	s32 priority = 0x30;
+	svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
+	job.thread = threadCreate(runJob, NULL, 0x20000, priority + 1, -1, false);
+	if (!job.thread) {
+		job.kind = JOB_NONE;
+		job.running = false;
+		finish(PANEL_FAILED, "Could not start sending (no memory for the worker).");
+	}
+}
+
+// While a job runs: follow it on the screens. Once it ends: show its result.
+static void followJob(void) {
+	if (job.kind == JOB_NONE) return;
+
+	if (job.running) {
+		state.panel = PANEL_BUSY;
+		state.selected = job.current;
+		syncCopyMessage(liveMessage, sizeof(liveMessage));
+		state.message = liveMessage;
+		state.signIn = syncCopySignIn(&liveSignIn) ? &liveSignIn : NULL;
+		return;
+	}
+
+	threadJoin(job.thread, U64_MAX);
+	threadFree(job.thread);
+	job.kind = JOB_NONE;
+	refresh();
+	finish(job.outcome, "%s", result);
+}
+
+static void stopJob(void) {
+	if (job.kind == JOB_NONE) return;
+
+	syncCancel();
+	threadJoin(job.thread, U64_MAX);
+	threadFree(job.thread);
+	job.kind = JOB_NONE;
+}
+
+static void sendSelected(void) {
+	if (state.games[state.selected].game->supported) startJob(JOB_SEND);
 }
 
 static void signOutSelected(void) {
@@ -175,7 +237,12 @@ int main(void) {
 
 		if (down & KEY_START) break;
 
-		if (state.count > 0) {
+		state.tick++;
+		if (job.kind != JOB_NONE) {
+			// While sending, only B (cancel) and START (exit) do anything.
+			if (down & KEY_B) syncCancel();
+			followJob();
+		} else if (state.count > 0) {
 			move(down);
 
 			UiButton touched = BUTTON_NONE;
@@ -186,13 +253,14 @@ int main(void) {
 			}
 
 			if ((down & KEY_A) || touched == BUTTON_SEND) sendSelected();
-			if ((down & KEY_Y) || touched == BUTTON_SEND_ALL) sendAll();
+			if ((down & KEY_Y) || touched == BUTTON_SEND_ALL) startJob(JOB_SEND_ALL);
 			if ((down & KEY_X) || touched == BUTTON_SIGN_OUT) signOutSelected();
 		}
 
 		uiDraw(&state);
 	}
 
+	stopJob();
 	statusFree();
 	if (state.networkReady) syncExit();
 	freeGames(games, state.count);

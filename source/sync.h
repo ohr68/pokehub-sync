@@ -1,6 +1,6 @@
 // Talking to PokeHub: sign-in by code (the OAuth device flow, through PokeHub's API) and save
-// uploads. Nothing here draws: the screens read the progress through syncMessage() and
-// syncPendingSignIn(), and draw it in the frame callback.
+// uploads. It runs on a worker thread and draws nothing: the drawing thread reads the progress
+// through syncCopyMessage() and syncCopySignIn(), and stops a send with syncCancel().
 #pragma once
 
 #include <3ds.h>
@@ -21,10 +21,6 @@ typedef struct {
 	char verificationUriComplete[224];
 } SyncSignInCode;
 
-// Draws one frame of the screens and says whether the player cancelled (B). Called while a
-// sign-in waits, and before each request so the latest message shows.
-typedef bool (*SyncFrame)(void);
-
 // Starts the console's network and reads PokeHub's address (sdmc:/3ds/pokehub-sync/server.txt,
 // or the default). False when the network can't start.
 bool syncInit(void);
@@ -36,13 +32,20 @@ const char* syncServer(void);
 // Sends a game's save to PokeHub as a new backup. When this console has no sign-in for the game,
 // it signs in by code first if `allowSignIn`, or returns SYNC_NEEDS_SIGN_IN. `isNew` says whether
 // PokeHub didn't have this save yet.
-SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, SyncFrame onFrame, bool* isNew);
+SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, bool* isNew);
 
 // The latest progress or result, in a sentence.
-const char* syncMessage(void);
+void syncCopyMessage(char* out, size_t size);
+void syncSetMessage(const char* text);
 
-// The code to approve while a sign-in waits for it, or NULL.
-const SyncSignInCode* syncPendingSignIn(void);
+// The code to approve while a sign-in waits for it; false when none is.
+bool syncCopySignIn(SyncSignInCode* out);
+
+// Stops the send under way at its next step, even mid-request. A new send starts uncancelled
+// only after syncResetCancel().
+void syncCancel(void);
+void syncResetCancel(void);
+bool syncCancelled(void);
 
 // Whether this console keeps a sign-in for the game.
 bool syncIsSignedIn(const char* clientId);

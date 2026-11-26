@@ -17,33 +17,55 @@
 
 static u32* socBuffer;
 static bool psReady;
+// The network settings service, to tell "no Wi-Fi" apart from "PokeHub isn't answering".
+static bool acReady;
 static char server[256] = DEFAULT_SERVER;
 
 // What the screens show: the latest progress or result, and the code while one is pending.
+// Written by the worker thread, read by the drawing one, so both go through the lock.
+static LightLock lock;
 static char message[256];
 static SyncSignInCode signInCode;
 static bool signInPending;
-static SyncFrame drawFrame;
+static volatile bool cancelled;
 
 static void report(const char* format, ...) {
+	LightLock_Lock(&lock);
 	va_list args;
 	va_start(args, format);
 	vsnprintf(message, sizeof(message), format, args);
 	va_end(args);
+	LightLock_Unlock(&lock);
 }
 
-// Draws a frame (so the screen shows the latest message before a blocking request), and says
-// whether the player cancelled.
-static bool frame(void) {
-	return drawFrame ? drawFrame() : false;
+void syncSetMessage(const char* text) {
+	report("%s", text);
 }
 
-const char* syncMessage(void) {
-	return message;
+void syncCopyMessage(char* out, size_t size) {
+	LightLock_Lock(&lock);
+	snprintf(out, size, "%s", message);
+	LightLock_Unlock(&lock);
 }
 
-const SyncSignInCode* syncPendingSignIn(void) {
-	return signInPending ? &signInCode : NULL;
+bool syncCopySignIn(SyncSignInCode* out) {
+	LightLock_Lock(&lock);
+	bool pending = signInPending;
+	if (pending) *out = signInCode;
+	LightLock_Unlock(&lock);
+	return pending;
+}
+
+void syncCancel(void) {
+	cancelled = true;
+}
+
+void syncResetCancel(void) {
+	cancelled = false;
+}
+
+bool syncCancelled(void) {
+	return cancelled;
 }
 
 // ---- Setup ---------------------------------------------------------------------------------
@@ -72,6 +94,7 @@ static void readServer(void) {
 }
 
 bool syncInit(void) {
+	LightLock_Init(&lock);
 	mkdir(APP_DIR, 0777);
 	readServer();
 
@@ -84,6 +107,7 @@ bool syncInit(void) {
 	}
 
 	psReady = R_SUCCEEDED(psInit());
+	acReady = R_SUCCEEDED(acInit());
 	curl_global_init(CURL_GLOBAL_DEFAULT);
 	return true;
 }
@@ -92,6 +116,7 @@ void syncExit(void) {
 	if (!socBuffer) return;
 
 	curl_global_cleanup();
+	if (acReady) acExit();
 	if (psReady) psExit();
 	socExit();
 	free(socBuffer);
@@ -143,6 +168,12 @@ static curl_mime* makeForm(CURL* curl, const SaveUpload* upload) {
 	return form;
 }
 
+// Called by curl as a transfer goes on: a non-zero answer stops it, so B cancels mid-request.
+static int onProgress(void* user, curl_off_t downTotal, curl_off_t downNow, curl_off_t upTotal, curl_off_t upNow) {
+	(void)user; (void)downTotal; (void)downNow; (void)upTotal; (void)upNow;
+	return cancelled ? 1 : 0;
+}
+
 // A request to PokeHub's API, with a JSON body or a save. Returns the HTTP status (-1 when
 // PokeHub couldn't be reached) and the answer's JSON in `answer`, if any.
 static long request(const char* path, json_t* json, const SaveUpload* upload, const char* accessToken, json_t** answer) {
@@ -181,14 +212,20 @@ static long request(const char* path, json_t* json, const SaveUpload* upload, co
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, onBody);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+	curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, onProgress);
+	curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 
 	long status = -1;
 	CURLcode result = curl_easy_perform(curl);
 	if (result == CURLE_OK) {
 		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 		if (body.size > 0) *answer = json_loadb(body.data, body.size, 0, NULL);
+	} else if (result == CURLE_ABORTED_BY_CALLBACK) {
+		report("Cancelled.");
+	} else if (result == CURLE_COULDNT_CONNECT || result == CURLE_OPERATION_TIMEDOUT || result == CURLE_COULDNT_RESOLVE_HOST) {
+		report("PokeHub isn't answering at %s. Is it running, on the same network as the console?", server);
 	} else {
-		report("Can't reach PokeHub at %s (%s).", server, curl_easy_strerror(result));
+		report("Couldn't talk to PokeHub (%s).", curl_easy_strerror(result));
 	}
 
 	free(body.data);
@@ -333,10 +370,12 @@ static SyncStatus signInByCode(const char* clientId, char** accessToken) {
 	const char* userCode = text(answer, "userCode");
 	const char* uri = text(answer, "verificationUri");
 	const char* uriComplete = text(answer, "verificationUriComplete");
+	LightLock_Lock(&lock);
 	snprintf(signInCode.userCode, sizeof(signInCode.userCode), "%s", userCode ? userCode : "");
 	snprintf(signInCode.verificationUri, sizeof(signInCode.verificationUri), "%s", uri ? uri : "");
 	snprintf(signInCode.verificationUriComplete, sizeof(signInCode.verificationUriComplete), "%s", uriComplete ? uriComplete : "");
 	signInPending = true;
+	LightLock_Unlock(&lock);
 	report("Waiting for you to approve...");
 	json_decref(answer);
 
@@ -344,8 +383,11 @@ static SyncStatus signInByCode(const char* clientId, char** accessToken) {
 	u64 next = osGetTime() + (u64)interval * 1000;
 	SyncStatus result = SYNC_FAILED;
 
-	while (aptMainLoop()) {
-		if (frame()) {
+	// This runs on the worker thread: it naps between checks, and the drawing thread shows the
+	// code meanwhile.
+	for (;;) {
+		svcSleepThread(100 * 1000 * 1000);
+		if (cancelled) {
 			result = SYNC_CANCELLED;
 			report("Cancelled.");
 			break;
@@ -379,7 +421,9 @@ static SyncStatus signInByCode(const char* clientId, char** accessToken) {
 		}
 	}
 
+	LightLock_Lock(&lock);
 	signInPending = false;
+	LightLock_Unlock(&lock);
 	free(deviceCode);
 	return result;
 }
@@ -391,7 +435,6 @@ static SyncStatus signIn(const char* clientId, bool allowSignIn, char** accessTo
 
 	if (refreshToken) {
 		report("Signing in...");
-		frame();
 		json_t* answer;
 		json_t* body = json_pack("{s:s, s:s}", "clientId", clientId, "refreshToken", refreshToken);
 		long status = request("games/device/refresh", body, NULL, NULL, &answer);
@@ -419,15 +462,21 @@ static SyncStatus signIn(const char* clientId, bool allowSignIn, char** accessTo
 
 // ---- Upload --------------------------------------------------------------------------------
 
-SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, SyncFrame onFrame, bool* isNew) {
-	drawFrame = onFrame;
+SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, bool* isNew) {
 	*isNew = false;
+
+	u32 wifi = 0;
+	if (acReady && R_SUCCEEDED(ACU_GetWifiStatus(&wifi)) && wifi == 0) {
+		report("No Wi-Fi: connect the console to the network PokeHub is on.");
+		return SYNC_FAILED;
+	}
+
 	char* accessToken;
 	SyncStatus status = signIn(clientId, allowSignIn, &accessToken);
+	if (cancelled) return SYNC_CANCELLED;
 	if (status != SYNC_OK) return status;
 
 	report("Sending the save...");
-	frame();
 
 	json_t* answer;
 	SaveUpload upload = { save, size };
@@ -440,11 +489,16 @@ SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSi
 				? "Sent: a new backup (%lu bytes). Open the game in PokeHub to sync it."
 				: "Sent. PokeHub already had this save (%lu bytes).",
 			size);
+	} else if (code == 401) {
+		// The token was refused (the sign-in was revoked in PokeHub, say): forget it.
+		syncSignOut(clientId);
+		report("PokeHub refused this console's sign-in. Send again to get a new code.");
 	} else {
 		reportError(code, answer);
 	}
 
 	json_decref(answer);
 	free(accessToken);
+	if (cancelled) return SYNC_CANCELLED;
 	return code == 200 ? SYNC_OK : SYNC_FAILED;
 }

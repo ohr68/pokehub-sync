@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include <citro2d.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -74,6 +75,18 @@ static void drawText(const char* string, float x, float y, float size, u32 color
 
 static void drawRect(float x, float y, float width, float height, u32 color) {
 	C2D_DrawRectSolid(x, y, 0.5f, width, height, color);
+}
+
+// Eight dots in a circle, the brightest one going round.
+static void drawSpinner(float centerX, float centerY, u32 tick) {
+	const int dots = 8;
+	int lead = (tick / 6) % dots;
+	for (int i = 0; i < dots; i++) {
+		float angle = i * 2.0f * (float)M_PI / dots - (float)M_PI / 2;
+		int age = (lead - i + dots) % dots;
+		u8 alpha = (u8)(0xFF - age * 0x1C);
+		C2D_DrawCircleSolid(centerX + cosf(angle) * 12, centerY + sinf(angle) * 12, 0.5f, 2.5f, C2D_Color32(0xFA, 0xFA, 0xFA, alpha));
+	}
 }
 
 // The "Pokémon" every name starts with is drawn small above the rest.
@@ -240,6 +253,10 @@ static void drawBottom(const UiState* state) {
 			: "Sends this game's save to PokeHub as a new backup. The game's page in PokeHub then syncs it.";
 	}
 	drawText(message ? message : "", 12, 42, 0.48f, color, 0, BOTTOM_WIDTH - 24);
+	if (state->panel == PANEL_BUSY) {
+		drawSpinner(BOTTOM_WIDTH / 2, 128, state->tick);
+		drawText("B: cancel", BOTTOM_WIDTH / 2, 146, 0.4f, COLOR_MUTED, C2D_AlignCenter, 0);
+	}
 
 	bool idle = state->panel != PANEL_BUSY;
 	bool canSend = idle && found->game->supported && state->networkReady;

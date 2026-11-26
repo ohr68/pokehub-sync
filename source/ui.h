@@ -34,6 +34,8 @@ typedef struct {
 	Panel panel;
 	const char* message;
 	const SyncSignInCode* signIn;
+	// Counts frames, for the spinner.
+	u32 tick;
 } UiState;
 
 typedef enum {
