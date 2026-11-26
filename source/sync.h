@@ -34,6 +34,26 @@ const char* syncServer(void);
 // PokeHub didn't have this save yet.
 SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, bool* isNew);
 
+// What PokeHub did to a save sent with syncEdit().
+typedef struct {
+	// Whether PokeHub changed the save; `content` (malloc'd, `size` bytes) is then the save to
+	// write into the game. The caller frees it.
+	bool changed;
+	u8* content;
+	u32 size;
+	// Pokémon put into the save, and the ones still waiting (no room, or a species the game
+	// doesn't have); `settled` came back from an earlier edit that never reached the game.
+	int delivered;
+	int notDelivered;
+	int settled;
+	// Where they went, such as "PIKACHU (box 1, slot 1)".
+	char deliveredText[160];
+} SyncEdit;
+
+// Sends a game's save to PokeHub, which backs it up and puts in the Pokémon waiting for the
+// game. Signs in like syncSave(). Nothing is written here: the caller writes `edit->content`.
+SyncStatus syncEdit(const char* clientId, const u8* save, u32 size, bool allowSignIn, SyncEdit* edit);
+
 // The latest progress or result, in a sentence.
 void syncCopyMessage(char* out, size_t size);
 void syncSetMessage(const char* text);

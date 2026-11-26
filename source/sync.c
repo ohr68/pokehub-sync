@@ -3,6 +3,7 @@
 #include <curl/curl.h>
 #include <jansson.h>
 #include <malloc.h>
+#include <mbedtls/base64.h>
 #include <mbedtls/sha256.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -462,43 +463,114 @@ static SyncStatus signIn(const char* clientId, bool allowSignIn, char** accessTo
 
 // ---- Upload --------------------------------------------------------------------------------
 
-SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, bool* isNew) {
-	*isNew = false;
+// Signs in and sends the save to `path` as a form. Returns the HTTP status (-1 when PokeHub
+// wasn't reached or nothing was sent, with the reason reported) and PokeHub's answer.
+static long sendSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, const char* path, json_t** answer, SyncStatus* status) {
+	*answer = NULL;
 
 	u32 wifi = 0;
 	if (acReady && R_SUCCEEDED(ACU_GetWifiStatus(&wifi)) && wifi == 0) {
 		report("No Wi-Fi: connect the console to the network PokeHub is on.");
-		return SYNC_FAILED;
+		*status = SYNC_FAILED;
+		return -1;
 	}
 
 	char* accessToken;
-	SyncStatus status = signIn(clientId, allowSignIn, &accessToken);
-	if (cancelled) return SYNC_CANCELLED;
-	if (status != SYNC_OK) return status;
+	*status = signIn(clientId, allowSignIn, &accessToken);
+	if (cancelled) *status = SYNC_CANCELLED;
+	if (*status != SYNC_OK) {
+		free(accessToken);
+		return -1;
+	}
 
 	report("Sending the save...");
+	SaveUpload upload = { save, size };
+	long code = request(path, NULL, &upload, accessToken, answer);
+	free(accessToken);
+
+	if (code == 401) {
+		// The token was refused (the sign-in was revoked in PokeHub, say): forget it.
+		syncSignOut(clientId);
+		report("PokeHub refused this console's sign-in. Send again to get a new code.");
+	} else if (code != 200) {
+		reportError(code, *answer);
+	}
+
+	*status = cancelled ? SYNC_CANCELLED : code == 200 ? SYNC_OK : SYNC_FAILED;
+	return code;
+}
+
+// "PIKACHU (box 1, slot 1), BLAZE (box 1, slot 2)": what went into the save.
+static void describeDelivered(json_t* list, char* out, size_t size) {
+	size_t used = 0;
+	out[0] = '\0';
+	size_t i;
+	json_t* entry;
+	json_array_foreach(list, i, entry) {
+		used += snprintf(out + used, used < size ? size - used : 0, "%s%s (box %d, slot %d)",
+			i ? ", " : "", text(entry, "name") ? text(entry, "name") : "?",
+			(int)json_integer_value(json_object_get(entry, "box")), (int)json_integer_value(json_object_get(entry, "slot")));
+		if (used >= size) break;
+	}
+}
+
+SyncStatus syncEdit(const char* clientId, const u8* save, u32 size, bool allowSignIn, SyncEdit* edit) {
+	*edit = (SyncEdit){ 0 };
 
 	json_t* answer;
-	SaveUpload upload = { save, size };
-	long code = request("game/save/files", NULL, &upload, accessToken, &answer);
+	SyncStatus status;
+	long code = sendSave(clientId, save, size, allowSignIn, "game/save/edits", &answer, &status);
+	if (code != 200 || status != SYNC_OK) {
+		json_decref(answer);
+		return status;
+	}
 
-	if (code == 200) {
+	edit->changed = json_is_true(json_object_get(answer, "changed"));
+	json_t* delivered = json_object_get(answer, "delivered");
+	json_t* notDelivered = json_object_get(answer, "notDelivered");
+	edit->delivered = (int)json_array_size(delivered);
+	edit->notDelivered = (int)json_array_size(notDelivered);
+	edit->settled = (int)json_integer_value(json_object_get(answer, "settled"));
+	describeDelivered(delivered, edit->deliveredText, sizeof(edit->deliveredText));
+
+	const char* content = text(answer, "content");
+	if (edit->changed) {
+		size_t length = 0;
+		size_t encoded = content ? strlen(content) : 0;
+		edit->content = malloc(encoded);
+		if (!content || !edit->content ||
+			mbedtls_base64_decode(edit->content, encoded, &length, (const u8*)content, encoded) != 0 || length != size) {
+			free(edit->content);
+			edit->content = NULL;
+			edit->changed = false;
+			report("PokeHub sent back a save that couldn't be read. Nothing was written.");
+			json_decref(answer);
+			return SYNC_FAILED;
+		}
+		edit->size = (u32)length;
+	}
+
+	report(edit->changed ? "PokeHub put Pokémon into the save." : "Sent. Nothing was waiting for this game.");
+	json_decref(answer);
+	return SYNC_OK;
+}
+
+SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, bool* isNew) {
+	*isNew = false;
+
+	json_t* answer;
+	SyncStatus status;
+	long code = sendSave(clientId, save, size, allowSignIn, "game/save/files", &answer, &status);
+
+	if (code == 200 && status == SYNC_OK) {
 		// PokeHub keeps one copy of each save: sending the same one again adds nothing.
 		*isNew = json_is_true(json_object_get(answer, "isNew"));
 		report(*isNew
 				? "Sent: a new backup (%lu bytes). Open the game in PokeHub to sync it."
 				: "Sent. PokeHub already had this save (%lu bytes).",
 			size);
-	} else if (code == 401) {
-		// The token was refused (the sign-in was revoked in PokeHub, say): forget it.
-		syncSignOut(clientId);
-		report("PokeHub refused this console's sign-in. Send again to get a new code.");
-	} else {
-		reportError(code, answer);
 	}
 
 	json_decref(answer);
-	free(accessToken);
-	if (cancelled) return SYNC_CANCELLED;
-	return code == 200 ? SYNC_OK : SYNC_FAILED;
+	return status;
 }

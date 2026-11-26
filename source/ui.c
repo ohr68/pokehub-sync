@@ -250,7 +250,8 @@ static void drawBottom(const UiState* state) {
 	if (state->panel == PANEL_IDLE && !message) {
 		message = !found->game->supported ? "PokeHub doesn't read this game's saves yet."
 			: !state->networkReady ? "The network isn't on: turn on Wi-Fi and open the app again."
-			: found->game->gba && !found->game->sdSavePath ?"Sends this game's save to PokeHub as a new backup. The GBA games' pages don't pick it up yet."
+			: found->game->sdSavePath ? "Sends this game's save to PokeHub, and puts in the Pokémon waiting for it (the old save is backed up first)."
+			: found->game->gba ? "Sends this game's save to PokeHub as a new backup. The GBA games' pages don't pick it up yet."
 			: "Sends this game's save to PokeHub as a new backup. The game's page in PokeHub then syncs it.";
 	}
 	drawText(message ? message : "", 12, 42, 0.48f, color, 0, BOTTOM_WIDTH - 24);

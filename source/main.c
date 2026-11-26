@@ -17,7 +17,7 @@
 #include "ui.h"
 
 static UiState state;
-static char result[320];
+static char result[512];
 
 // The send under way, on a worker thread so the screens keep drawing. The worker only reads the
 // game list and writes `job`; the drawing thread reads `job.current` while it runs, and the rest
@@ -57,6 +57,58 @@ static void finish(Panel panel, const char* format, ...) {
 
 // ---- On the worker thread ------------------------------------------------------------------
 
+// A game whose save the console can write: PokeHub puts the waiting Pokémon in and the edited
+// save replaces the game's, after a backup. Leaves the outcome in `result`.
+static SyncStatus editGame(const FoundGame* found, const u8* save, u32 size, bool allowSignIn) {
+	const char* clientId = found->game->clientId;
+	SyncEdit edit;
+	SyncStatus status = syncEdit(clientId, save, size, allowSignIn, &edit);
+
+	if (status != SYNC_OK) {
+		syncCopyMessage(result, sizeof(result));
+		return status;
+	}
+
+	if (!edit.changed) {
+		snprintf(result, sizeof(result), "Sent. Nothing was waiting for this game.%s",
+			edit.notDelivered ? " Some Pokémon can't go in: see them in PokeHub." : "");
+		statusRecord(clientId, SENT_NEW);
+		return SYNC_OK;
+	}
+
+	// Past this point PokeHub has recorded them as delivered. Not writing is still safe: the next
+	// send shows they never arrived, and they wait for delivery again.
+	if (syncCancelled()) {
+		free(edit.content);
+		snprintf(result, sizeof(result), "Cancelled. The save wasn't changed.");
+		return SYNC_CANCELLED;
+	}
+
+	syncSetMessage("Writing the save...");
+	char backup[160];
+	SaveWrite written = writeSave(found, save, edit.content, edit.size, backup, sizeof(backup));
+	free(edit.content);
+
+	switch (written) {
+		case WRITE_OK:
+			snprintf(result, sizeof(result), "Done: %s. Open the game to see %s. The old save is backed up on the SD card.",
+				edit.deliveredText, edit.delivered == 1 ? "it" : "them");
+			statusRecord(clientId, SENT_NEW);
+			return SYNC_OK;
+		case WRITE_NO_BACKUP:
+			snprintf(result, sizeof(result), "Couldn't back up the save on the SD card, so it wasn't changed. The Pokémon go in on the next send.");
+			break;
+		case WRITE_RESTORE_FAILED:
+			snprintf(result, sizeof(result), "Writing failed and the old save couldn't be put back. Copy %s over the game's save before playing.", backup + strlen("sdmc:"));
+			break;
+		default:
+			snprintf(result, sizeof(result), "Couldn't write the save; the game still has its old one. The Pokémon go in on the next send.");
+			break;
+	}
+	statusRecord(clientId, SENT_FAILED);
+	return SYNC_FAILED;
+}
+
 // Reads one game's save and sends it, recording how it went. Leaves the outcome in `result`.
 static SyncStatus sendGame(int index, bool allowSignIn) {
 	const FoundGame* found = &state.games[index];
@@ -75,6 +127,8 @@ static SyncStatus sendGame(int index, bool allowSignIn) {
 		snprintf(result, sizeof(result), "Could not read the save (error 0x%08lX).", error);
 	} else if (size != found->game->saveSize) {
 		snprintf(result, sizeof(result), "The save has %lu bytes, not the expected %lu: not sent.", size, found->game->saveSize);
+	} else if (found->game->sdSavePath) {
+		status = editGame(found, save, size, allowSignIn);
 	} else {
 		bool isNew = false;
 		status = syncSave(clientId, save, size, allowSignIn, &isNew);

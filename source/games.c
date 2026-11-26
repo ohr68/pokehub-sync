@@ -5,6 +5,8 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <string.h>
 
 #define TITLE_HIGH 0x00040000
@@ -265,6 +267,70 @@ static u32 readSdSave(const char* path, u32 expected, u8** out, Result* error) {
 	}
 	fclose(file);
 	return *out ? (u32)size : 0;
+}
+
+// ---- Writing ports' saves -------------------------------------------------------------------
+
+#define BACKUP_DIR "sdmc:/3ds/pokehub-sync/backups"
+
+static bool writeFile(const char* path, const u8* data, u32 size) {
+	FILE* file = fopen(path, "wb");
+	if (!file) return false;
+	bool ok = fwrite(data, 1, size, file) == size;
+	ok = fflush(file) == 0 && ok;
+	return fclose(file) == 0 && ok;
+}
+
+// Whether the file holds exactly these bytes.
+static bool fileMatches(const char* path, const u8* data, u32 size) {
+	u8* read = NULL;
+	Result error;
+	u32 length = readSdSave(path, size, &read, &error);
+	bool same = length == size && memcmp(read, data, size) == 0;
+	free(read);
+	return same;
+}
+
+SaveWrite writeSave(const FoundGame* found, const u8* current, const u8* edited, u32 size, char* backupPath, size_t backupSize) {
+	const char* path = found->game->sdSavePath;
+	if (!path) return WRITE_UNSUPPORTED;
+
+	// The game's save as it is now, kept on the SD card, named by when it was replaced.
+	char folder[128];
+	snprintf(folder, sizeof(folder), BACKUP_DIR "/%s", found->game->clientId);
+	mkdir(BACKUP_DIR, 0777);
+	mkdir(folder, 0777);
+
+	time_t now = time(NULL);
+	struct tm when = *localtime(&now);
+	snprintf(backupPath, backupSize, "%s/%04d%02d%02d-%02d%02d%02d.sav", folder,
+		when.tm_year + 1900, when.tm_mon + 1, when.tm_mday, when.tm_hour, when.tm_min, when.tm_sec);
+	if (!writeFile(backupPath, current, size) || !fileMatches(backupPath, current, size)) return WRITE_NO_BACKUP;
+
+	// The new save goes next to the old one first; only a complete, checked copy replaces it.
+	char next[160], old[160];
+	snprintf(next, sizeof(next), "%s.new", path);
+	snprintf(old, sizeof(old), "%s.old", path);
+	if (!writeFile(next, edited, size) || !fileMatches(next, edited, size)) {
+		remove(next);
+		return WRITE_FAILED;
+	}
+
+	// FAT can't rename over a file: the old one steps aside, then comes back if anything fails.
+	remove(old);
+	if (rename(path, old) != 0) {
+		remove(next);
+		return WRITE_FAILED;
+	}
+	if (rename(next, path) != 0 || !fileMatches(path, edited, size)) {
+		remove(path);
+		rename(old, path);
+		remove(next);
+		return fileMatches(path, current, size) ? WRITE_FAILED : WRITE_RESTORE_FAILED;
+	}
+
+	remove(old);
+	return WRITE_OK;
 }
 
 u32 readSave(const FoundGame* found, u8** out, Result* error) {

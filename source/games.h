@@ -49,3 +49,20 @@ const char* unknownGbaTitles(void);
 // slot) into a new buffer.
 // Returns its size, or 0 on failure (with the reason in `error`).
 u32 readSave(const FoundGame* found, u8** out, Result* error);
+
+typedef enum {
+	WRITE_OK,
+	// The game keeps its save where PokeHub can't write it yet.
+	WRITE_UNSUPPORTED,
+	// The current save couldn't be backed up, so nothing was changed.
+	WRITE_NO_BACKUP,
+	// The new save couldn't be written; the game still has its old one.
+	WRITE_FAILED,
+	// Writing failed and the old save couldn't be put back: restore it from the backup.
+	WRITE_RESTORE_FAILED,
+} SaveWrite;
+
+// Replaces the game's save with `edited`, after backing `current` up to
+// sdmc:/3ds/pokehub-sync/backups/<client id>/ (its path in `backupPath`). Each file is read back
+// and compared before the next step. Only the GBA ports' saves for now.
+SaveWrite writeSave(const FoundGame* found, const u8* current, const u8* edited, u32 size, char* backupPath, size_t backupSize);
