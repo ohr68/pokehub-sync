@@ -48,11 +48,33 @@ typedef struct {
 	int settled;
 	// Where they went, such as "PIKACHU (box 1, slot 1)".
 	char deliveredText[160];
+	// Taken out to the hub, such as "CATERPIE, BLAZE".
+	int withdrawn;
+	char withdrawnText[160];
 } SyncEdit;
 
-// Sends a game's save to PokeHub, which backs it up and puts in the Pokémon waiting for the
-// game. Signs in like syncSave(). Nothing is written here: the caller writes `edit->content`.
-SyncStatus syncEdit(const char* clientId, const u8* save, u32 size, bool allowSignIn, SyncEdit* edit);
+// Sends a game's save to PokeHub, which backs it up, takes out the PC box Pokémon listed in
+// `withdraw` (catch keys separated by commas, or NULL) for the hub, and puts in the Pokémon
+// waiting for the game. Signs in like syncSave(). Nothing is written here: the caller writes
+// `edit->content`.
+SyncStatus syncEdit(const char* clientId, const u8* save, u32 size, bool allowSignIn, const char* withdraw, SyncEdit* edit);
+
+// A Pokémon in a save's PC boxes, as PokeHub read it.
+typedef struct {
+	// Both from 1, as the game shows them.
+	u8 box;
+	u8 slot;
+	u8 level;
+	bool isShiny;
+	char name[16];
+	// How PokeHub knows it, such as "gen3-1622bb11-71678e58".
+	char catchKey[32];
+} BoxPokemon;
+
+#define MAX_BOX_POKEMON 420
+
+// Asks PokeHub what's in the save's PC boxes (PokeHub reads the save; nothing is stored).
+SyncStatus syncReadBoxes(const char* clientId, const u8* save, u32 size, bool allowSignIn, BoxPokemon* out, int* count);
 
 // The latest progress or result, in a sentence.
 void syncCopyMessage(char* out, size_t size);

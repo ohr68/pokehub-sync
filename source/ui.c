@@ -30,11 +30,22 @@
 #define BUTTON_Y 170
 #define BUTTON_HEIGHT 56
 #define SEND_X 12
-#define SEND_WIDTH 116
-#define SEND_ALL_X 136
-#define SEND_ALL_WIDTH 92
-#define SIGN_OUT_X 236
-#define SIGN_OUT_WIDTH 72
+#define SEND_WIDTH 70
+#define SEND_ALL_X 86
+#define SEND_ALL_WIDTH 70
+#define TO_HUB_X 160
+#define TO_HUB_WIDTH 70
+#define SIGN_OUT_X 234
+#define SIGN_OUT_WIDTH 74
+// The box screen's two buttons.
+#define MOVE_X 12
+#define MOVE_WIDTH 200
+#define BACK_X 216
+#define BACK_WIDTH 92
+
+#define BOX_TOP 58
+#define BOX_CELL_WIDTH 64
+#define BOX_CELL_HEIGHT 36
 
 static C3D_RenderTarget* top;
 static C3D_RenderTarget* bottom;
@@ -142,6 +153,40 @@ static void drawCard(const UiState* state, int i, float x, float y) {
 	drawText(status, x + 62, y + 41, 0.38f, color, 0, 0);
 }
 
+int uiBoxPokemonAt(const UiState* state, int slot) {
+	for (int i = 0; i < state->boxCount; i++) {
+		if (state->boxPokemon[i].box == state->box + 1 && state->boxPokemon[i].slot == slot + 1) return i;
+	}
+	return -1;
+}
+
+// The box shown, as the game lays it out: 6 columns, 5 rows. Picked Pokémon are red; the
+// cursor is a white frame.
+static void drawBoxes(const UiState* state) {
+	char title[32];
+	snprintf(title, sizeof(title), "Box %d of %d", state->box + 1, BOX_COUNT);
+	drawText("L", 12, HEADER_HEIGHT + 6, 0.5f, COLOR_MUTED, 0, 0);
+	drawText(title, TOP_WIDTH / 2, HEADER_HEIGHT + 4, 0.55f, COLOR_WHITE, C2D_AlignCenter, 0);
+	drawText("R", TOP_WIDTH - 12, HEADER_HEIGHT + 6, 0.5f, COLOR_MUTED, C2D_AlignRight, 0);
+
+	for (int slot = 0; slot < BOX_SLOTS; slot++) {
+		float x = 8 + (slot % BOX_COLUMNS) * BOX_CELL_WIDTH;
+		float y = BOX_TOP + (slot / BOX_COLUMNS) * BOX_CELL_HEIGHT;
+		int i = uiBoxPokemonAt(state, slot);
+		bool picked = i >= 0 && state->picked[i];
+
+		if (slot == state->cursor) drawRect(x - 1, y - 1, BOX_CELL_WIDTH, BOX_CELL_HEIGHT, COLOR_WHITE);
+		drawRect(x + 1, y + 1, BOX_CELL_WIDTH - 4, BOX_CELL_HEIGHT - 4, picked ? COLOR_RED : i >= 0 ? COLOR_CARD_SELECTED : COLOR_CARD);
+		if (i < 0) continue;
+
+		const BoxPokemon* pokemon = &state->boxPokemon[i];
+		char level[16];
+		snprintf(level, sizeof(level), "Lv %d%s", pokemon->level, pokemon->isShiny ? "  shiny" : "");
+		drawText(pokemon->name, x + 5, y + 4, 0.38f, COLOR_WHITE, 0, 0);
+		drawText(level, x + 5, y + 18, 0.34f, pokemon->isShiny ? COLOR_AMBER : COLOR_MUTED, 0, 0);
+	}
+}
+
 static void drawTop(const UiState* state) {
 	C2D_TargetClear(top, COLOR_BACKGROUND);
 	C2D_SceneBegin(top);
@@ -152,6 +197,11 @@ static void drawTop(const UiState* state) {
 
 	if (state->panel == PANEL_BUSY && state->signIn) {
 		drawSignInTop(state->signIn);
+		return;
+	}
+
+	if (state->panel == PANEL_BOXES) {
+		drawBoxes(state);
 		return;
 	}
 
@@ -243,6 +293,18 @@ static void drawBottom(const UiState* state) {
 	const FoundGame* found = &state->games[state->selected];
 	drawText(found->game->name, 12, 10, 0.6f, COLOR_WHITE, 0, 0);
 
+	if (state->panel == PANEL_BOXES) {
+		drawText("Pick the Pokémon to move to the hub. They leave the game's save, which is backed up first.",
+			12, 42, 0.48f, COLOR_MUTED, 0, BOTTOM_WIDTH - 24);
+		drawText("D-Pad: move   A: pick   L/R: box", BOTTOM_WIDTH / 2, 120, 0.42f, COLOR_MUTED, C2D_AlignCenter, 0);
+
+		char label[32];
+		snprintf(label, sizeof(label), state->pickedCount ? "Move %d to hub" : "Move to hub", state->pickedCount);
+		drawButton(label, "X", MOVE_X, MOVE_WIDTH, COLOR_RED, state->pickedCount > 0);
+		drawButton("Back", "B", BACK_X, BACK_WIDTH, COLOR_RED_DARK, true);
+		return;
+	}
+
 	const char* message = state->message;
 	u32 color = COLOR_MUTED;
 	if (state->panel == PANEL_DONE) color = COLOR_GREEN;
@@ -268,6 +330,7 @@ static void drawBottom(const UiState* state) {
 
 	drawButton(state->panel == PANEL_BUSY ? "Sending..." : "Send", "A", SEND_X, SEND_WIDTH, COLOR_RED, canSend);
 	drawButton("Send all", "Y", SEND_ALL_X, SEND_ALL_WIDTH, COLOR_RED, idle && state->networkReady && anySignedIn);
+	drawButton("To hub", "R", TO_HUB_X, TO_HUB_WIDTH, COLOR_RED, canSend && found->game->sdSavePath);
 	drawButton("Sign out", "X", SIGN_OUT_X, SIGN_OUT_WIDTH, COLOR_RED_DARK, canSignOut);
 
 	drawText(state->server, BOTTOM_WIDTH / 2, 228, 0.34f, COLOR_DISABLED, C2D_AlignCenter, 0);
@@ -282,9 +345,14 @@ void uiDraw(const UiState* state) {
 }
 
 UiButton uiButtonAt(const UiState* state, touchPosition touch) {
-	(void)state;
 	if (touch.py < BUTTON_Y || touch.py >= BUTTON_Y + BUTTON_HEIGHT) return BUTTON_NONE;
+	if (state->panel == PANEL_BOXES) {
+		if (touch.px >= MOVE_X && touch.px < MOVE_X + MOVE_WIDTH) return BUTTON_MOVE;
+		if (touch.px >= BACK_X && touch.px < BACK_X + BACK_WIDTH) return BUTTON_BACK;
+		return BUTTON_NONE;
+	}
 	if (touch.px >= SEND_X && touch.px < SEND_X + SEND_WIDTH) return BUTTON_SEND;
+	if (touch.px >= TO_HUB_X && touch.px < TO_HUB_X + TO_HUB_WIDTH) return BUTTON_TO_HUB;
 	if (touch.px >= SEND_ALL_X && touch.px < SEND_ALL_X + SEND_ALL_WIDTH) return BUTTON_SEND_ALL;
 	if (touch.px >= SIGN_OUT_X && touch.px < SIGN_OUT_X + SIGN_OUT_WIDTH) return BUTTON_SIGN_OUT;
 	return BUTTON_NONE;

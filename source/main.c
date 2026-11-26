@@ -22,7 +22,7 @@ static char result[512];
 // The send under way, on a worker thread so the screens keep drawing. The worker only reads the
 // game list and writes `job`; the drawing thread reads `job.current` while it runs, and the rest
 // once it's joined.
-typedef enum { JOB_NONE, JOB_SEND, JOB_SEND_ALL } JobKind;
+typedef enum { JOB_NONE, JOB_SEND, JOB_SEND_ALL, JOB_BOXES, JOB_WITHDRAW } JobKind;
 
 static struct {
 	JobKind kind;
@@ -32,6 +32,13 @@ static struct {
 	volatile int current;
 	Panel outcome;
 } job;
+
+// The box screen: the save's PC box Pokémon as PokeHub read them, the ones picked, and their
+// catch keys sent to move them to the hub.
+static BoxPokemon boxPokemon[MAX_BOX_POKEMON];
+static bool picked[MAX_BOX_POKEMON];
+static int boxCount;
+static char withdrawKeys[MAX_BOX_POKEMON * 24];
 
 // What the screens show while it runs, copied from the worker each frame.
 static char liveMessage[256];
@@ -59,10 +66,10 @@ static void finish(Panel panel, const char* format, ...) {
 
 // A game whose save the console can write: PokeHub puts the waiting Pokémon in and the edited
 // save replaces the game's, after a backup. Leaves the outcome in `result`.
-static SyncStatus editGame(const FoundGame* found, const u8* save, u32 size, bool allowSignIn) {
+static SyncStatus editGame(const FoundGame* found, const u8* save, u32 size, bool allowSignIn, const char* withdraw) {
 	const char* clientId = found->game->clientId;
 	SyncEdit edit;
-	SyncStatus status = syncEdit(clientId, save, size, allowSignIn, &edit);
+	SyncStatus status = syncEdit(clientId, save, size, allowSignIn, withdraw, &edit);
 
 	if (status != SYNC_OK) {
 		syncCopyMessage(result, sizeof(result));
@@ -76,8 +83,8 @@ static SyncStatus editGame(const FoundGame* found, const u8* save, u32 size, boo
 		return SYNC_OK;
 	}
 
-	// Past this point PokeHub has recorded them as delivered. Not writing is still safe: the next
-	// send shows they never arrived, and they wait for delivery again.
+	// Past this point PokeHub has recorded the change. Not writing is still safe: the next send
+	// shows the game never got it, and PokeHub puts every Pokémon back where the save says.
 	if (syncCancelled()) {
 		free(edit.content);
 		snprintf(result, sizeof(result), "Cancelled. The save wasn't changed.");
@@ -90,27 +97,31 @@ static SyncStatus editGame(const FoundGame* found, const u8* save, u32 size, boo
 	free(edit.content);
 
 	switch (written) {
-		case WRITE_OK:
-			snprintf(result, sizeof(result), "Done: %s. Open the game to see %s. The old save is backed up on the SD card.",
-				edit.deliveredText, edit.delivered == 1 ? "it" : "them");
+		case WRITE_OK: {
+			size_t used = snprintf(result, sizeof(result), "Done.");
+			if (edit.withdrawn) used += snprintf(result + used, sizeof(result) - used, " To the hub: %s.", edit.withdrawnText);
+			if (edit.delivered) used += snprintf(result + used, sizeof(result) - used, " Into the PC: %s.", edit.deliveredText);
+			snprintf(result + used, sizeof(result) - used, " The old save is backed up on the SD card.");
 			statusRecord(clientId, SENT_NEW);
 			return SYNC_OK;
+		}
 		case WRITE_NO_BACKUP:
-			snprintf(result, sizeof(result), "Couldn't back up the save on the SD card, so it wasn't changed. The Pokémon go in on the next send.");
+			snprintf(result, sizeof(result), "Couldn't back up the save on the SD card, so it wasn't changed. PokeHub sorts it out on the next send.");
 			break;
 		case WRITE_RESTORE_FAILED:
 			snprintf(result, sizeof(result), "Writing failed and the old save couldn't be put back. Copy %s over the game's save before playing.", backup + strlen("sdmc:"));
 			break;
 		default:
-			snprintf(result, sizeof(result), "Couldn't write the save; the game still has its old one. The Pokémon go in on the next send.");
+			snprintf(result, sizeof(result), "Couldn't write the save; the game still has its old one. PokeHub sorts it out on the next send.");
 			break;
 	}
 	statusRecord(clientId, SENT_FAILED);
 	return SYNC_FAILED;
 }
 
-// Reads one game's save and sends it, recording how it went. Leaves the outcome in `result`.
-static SyncStatus sendGame(int index, bool allowSignIn) {
+// Reads one game's save and sends it, recording how it went; `withdraw` lists catch keys to
+// move to the hub (a port only), or is NULL. Leaves the outcome in `result`.
+static SyncStatus sendGame(int index, bool allowSignIn, const char* withdraw) {
 	const FoundGame* found = &state.games[index];
 	const char* clientId = found->game->clientId;
 	job.current = index;
@@ -128,7 +139,7 @@ static SyncStatus sendGame(int index, bool allowSignIn) {
 	} else if (size != found->game->saveSize) {
 		snprintf(result, sizeof(result), "The save has %lu bytes, not the expected %lu: not sent.", size, found->game->saveSize);
 	} else if (found->game->sdSavePath) {
-		status = editGame(found, save, size, allowSignIn);
+		status = editGame(found, save, size, allowSignIn, withdraw);
 	} else {
 		bool isNew = false;
 		status = syncSave(clientId, save, size, allowSignIn, &isNew);
@@ -162,7 +173,7 @@ static Panel sendAll(void) {
 		}
 
 		tried++;
-		SyncStatus status = sendGame(i, false);
+		SyncStatus status = sendGame(i, false, NULL);
 		if (status == SYNC_OK) sent++;
 		else if (status == SYNC_NEEDS_SIGN_IN) appendName(needSignIn, sizeof(needSignIn), game);
 		else if (status == SYNC_FAILED) failed++;
@@ -179,14 +190,44 @@ static Panel sendAll(void) {
 	return failed > 0 ? PANEL_FAILED : PANEL_DONE;
 }
 
+// Asks PokeHub what's in the game's PC boxes, for the box screen.
+static Panel readBoxes(int index) {
+	const FoundGame* found = &state.games[index];
+	syncSetMessage("Reading the save...");
+	boxCount = 0;
+
+	u8* save = NULL;
+	Result error = 0;
+	u32 size = readSave(found, &save, &error);
+	if (size != found->game->saveSize) {
+		free(save);
+		snprintf(result, sizeof(result), "Could not read the save.");
+		return PANEL_FAILED;
+	}
+
+	SyncStatus status = syncReadBoxes(found->game->clientId, save, size, true, boxPokemon, &boxCount);
+	free(save);
+	syncCopyMessage(result, sizeof(result));
+	if (status != SYNC_OK) return status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED;
+	return boxCount > 0 ? PANEL_BOXES : PANEL_DONE;
+}
+
 static void runJob(void* argument) {
 	(void)argument;
+	SyncStatus status;
 
-	if (job.kind == JOB_SEND) {
-		SyncStatus status = sendGame(job.current, true);
-		job.outcome = status == SYNC_OK ? PANEL_DONE : status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED;
-	} else {
-		job.outcome = sendAll();
+	switch (job.kind) {
+		case JOB_SEND:
+		case JOB_WITHDRAW:
+			status = sendGame(job.current, true, job.kind == JOB_WITHDRAW ? withdrawKeys : NULL);
+			job.outcome = status == SYNC_OK ? PANEL_DONE : status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED;
+			break;
+		case JOB_BOXES:
+			job.outcome = readBoxes(job.current);
+			break;
+		default:
+			job.outcome = sendAll();
+			break;
 	}
 
 	job.running = false;
@@ -232,6 +273,51 @@ static void followJob(void) {
 	job.kind = JOB_NONE;
 	refresh();
 	finish(job.outcome, "%s", result);
+
+	if (job.outcome == PANEL_BOXES) {
+		// Opens on the first box with a Pokémon, nothing picked.
+		memset(picked, 0, sizeof(picked));
+		state.boxPokemon = boxPokemon;
+		state.picked = picked;
+		state.boxCount = boxCount;
+		state.pickedCount = 0;
+		state.box = boxPokemon[0].box - 1;
+		state.cursor = 0;
+		for (int i = 0; i < boxCount; i++) {
+			if (boxPokemon[i].box - 1 < state.box) state.box = boxPokemon[i].box - 1;
+		}
+	}
+}
+
+// On the box screen: the D-pad moves the cursor, L and R change box, A picks or unpicks, X
+// moves the picked Pokémon to the hub, B goes back.
+static void pickBoxes(u32 down, UiButton touched) {
+	if (down & KEY_RIGHT && state.cursor % BOX_COLUMNS < BOX_COLUMNS - 1) state.cursor++;
+	if (down & KEY_LEFT && state.cursor % BOX_COLUMNS > 0) state.cursor--;
+	if (down & KEY_DOWN && state.cursor + BOX_COLUMNS < BOX_SLOTS) state.cursor += BOX_COLUMNS;
+	if (down & KEY_UP && state.cursor >= BOX_COLUMNS) state.cursor -= BOX_COLUMNS;
+	if (down & KEY_R) state.box = (state.box + 1) % BOX_COUNT;
+	if (down & KEY_L) state.box = (state.box + BOX_COUNT - 1) % BOX_COUNT;
+
+	if (down & KEY_A) {
+		int i = uiBoxPokemonAt(&state, state.cursor);
+		if (i >= 0) {
+			picked[i] = !picked[i];
+			state.pickedCount += picked[i] ? 1 : -1;
+		}
+	}
+
+	if (((down & KEY_X) || touched == BUTTON_MOVE) && state.pickedCount > 0) {
+		size_t used = 0;
+		withdrawKeys[0] = '\0';
+		for (int i = 0; i < boxCount; i++) {
+			if (picked[i]) used += snprintf(withdrawKeys + used, sizeof(withdrawKeys) - used, "%s%s", used ? "," : "", boxPokemon[i].catchKey);
+		}
+		startJob(JOB_WITHDRAW);
+	} else if ((down & KEY_B) || touched == BUTTON_BACK) {
+		state.panel = PANEL_IDLE;
+		state.message = NULL;
+	}
 }
 
 static void stopJob(void) {
@@ -245,6 +331,10 @@ static void stopJob(void) {
 
 static void sendSelected(void) {
 	if (state.games[state.selected].game->supported) startJob(JOB_SEND);
+}
+
+static void toHubSelected(void) {
+	if (state.games[state.selected].game->sdSavePath) startJob(JOB_BOXES);
 }
 
 static void signOutSelected(void) {
@@ -306,8 +396,6 @@ int main(void) {
 			if (down & KEY_B) syncCancel();
 			followJob();
 		} else if (state.count > 0) {
-			move(down);
-
 			UiButton touched = BUTTON_NONE;
 			if (down & KEY_TOUCH) {
 				touchPosition touch;
@@ -315,6 +403,14 @@ int main(void) {
 				touched = uiButtonAt(&state, touch);
 			}
 
+			if (state.panel == PANEL_BOXES) {
+				pickBoxes(down, touched);
+				uiDraw(&state);
+				continue;
+			}
+
+			move(down);
+			if ((down & KEY_R) || touched == BUTTON_TO_HUB) toHubSelected();
 			if ((down & KEY_A) || touched == BUTTON_SEND) sendSelected();
 			if ((down & KEY_Y) || touched == BUTTON_SEND_ALL) startJob(JOB_SEND_ALL);
 			if ((down & KEY_X) || touched == BUTTON_SIGN_OUT) signOutSelected();

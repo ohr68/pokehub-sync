@@ -18,6 +18,8 @@ typedef enum {
 	PANEL_BUSY,
 	PANEL_DONE,
 	PANEL_FAILED,
+	// Picking PC box Pokémon to move to the hub.
+	PANEL_BOXES,
 } Panel;
 
 typedef struct {
@@ -36,6 +38,15 @@ typedef struct {
 	const SyncSignInCode* signIn;
 	// Counts frames, for the spinner.
 	u32 tick;
+
+	// The box screen: the save's PC box Pokémon, which are picked, the box shown (from 0) and
+	// the slot under the cursor (0 to 29).
+	const BoxPokemon* boxPokemon;
+	const bool* picked;
+	int boxCount;
+	int pickedCount;
+	int box;
+	int cursor;
 } UiState;
 
 typedef enum {
@@ -43,6 +54,10 @@ typedef enum {
 	BUTTON_SEND,
 	BUTTON_SEND_ALL,
 	BUTTON_SIGN_OUT,
+	BUTTON_TO_HUB,
+	// On the box screen.
+	BUTTON_MOVE,
+	BUTTON_BACK,
 } UiButton;
 
 bool uiInit(void);
@@ -56,3 +71,11 @@ UiButton uiButtonAt(const UiState* state, touchPosition touch);
 
 // How many cards a row holds on the top screen.
 #define CARD_COLUMNS 2
+
+// A PC box: 6 columns, 5 rows; 14 boxes.
+#define BOX_COLUMNS 6
+#define BOX_SLOTS 30
+#define BOX_COUNT 14
+
+// The Pokémon in the shown box's slot (0 to 29), or -1 when it's empty.
+int uiBoxPokemonAt(const UiState* state, int slot);

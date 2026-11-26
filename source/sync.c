@@ -152,6 +152,8 @@ static size_t onBody(void* chunk, size_t itemSize, size_t count, void* user) {
 typedef struct {
 	const u8* data;
 	u32 size;
+	// Catch keys to take out of the save, for save/edits; NULL for none.
+	const char* withdraw;
 } SaveUpload;
 
 static curl_mime* makeForm(CURL* curl, const SaveUpload* upload) {
@@ -166,6 +168,12 @@ static curl_mime* makeForm(CURL* curl, const SaveUpload* upload) {
 	part = curl_mime_addpart(form);
 	curl_mime_name(part, "label");
 	curl_mime_data(part, UPLOAD_LABEL, CURL_ZERO_TERMINATED);
+
+	if (upload->withdraw && upload->withdraw[0]) {
+		part = curl_mime_addpart(form);
+		curl_mime_name(part, "withdraw");
+		curl_mime_data(part, upload->withdraw, CURL_ZERO_TERMINATED);
+	}
 	return form;
 }
 
@@ -465,7 +473,7 @@ static SyncStatus signIn(const char* clientId, bool allowSignIn, char** accessTo
 
 // Signs in and sends the save to `path` as a form. Returns the HTTP status (-1 when PokeHub
 // wasn't reached or nothing was sent, with the reason reported) and PokeHub's answer.
-static long sendSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, const char* path, json_t** answer, SyncStatus* status) {
+static long sendSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, const char* path, const char* withdraw, json_t** answer, SyncStatus* status) {
 	*answer = NULL;
 
 	u32 wifi = 0;
@@ -484,7 +492,7 @@ static long sendSave(const char* clientId, const u8* save, u32 size, bool allowS
 	}
 
 	report("Sending the save...");
-	SaveUpload upload = { save, size };
+	SaveUpload upload = { save, size, withdraw };
 	long code = request(path, NULL, &upload, accessToken, answer);
 	free(accessToken);
 
@@ -514,12 +522,53 @@ static void describeDelivered(json_t* list, char* out, size_t size) {
 	}
 }
 
-SyncStatus syncEdit(const char* clientId, const u8* save, u32 size, bool allowSignIn, SyncEdit* edit) {
+// "CATERPIE, BLAZE": names from a list of PokeHub's answer.
+static void describeNames(json_t* list, char* out, size_t size) {
+	size_t used = 0;
+	out[0] = '\0';
+	size_t i;
+	json_t* entry;
+	json_array_foreach(list, i, entry) {
+		used += snprintf(out + used, used < size ? size - used : 0, "%s%s", i ? ", " : "", text(entry, "name") ? text(entry, "name") : "?");
+		if (used >= size) break;
+	}
+}
+
+SyncStatus syncReadBoxes(const char* clientId, const u8* save, u32 size, bool allowSignIn, BoxPokemon* out, int* count) {
+	*count = 0;
+
+	json_t* answer;
+	SyncStatus status;
+	long code = sendSave(clientId, save, size, allowSignIn, "game/save/boxes", NULL, &answer, &status);
+	if (code != 200 || status != SYNC_OK) {
+		json_decref(answer);
+		return status;
+	}
+
+	size_t i;
+	json_t* entry;
+	json_array_foreach(json_object_get(answer, "pokemon"), i, entry) {
+		if (*count >= MAX_BOX_POKEMON) break;
+		BoxPokemon* pokemon = &out[(*count)++];
+		pokemon->box = (u8)json_integer_value(json_object_get(entry, "box"));
+		pokemon->slot = (u8)json_integer_value(json_object_get(entry, "slot"));
+		pokemon->level = (u8)json_integer_value(json_object_get(entry, "level"));
+		pokemon->isShiny = json_is_true(json_object_get(entry, "isShiny"));
+		snprintf(pokemon->name, sizeof(pokemon->name), "%s", text(entry, "name") ? text(entry, "name") : "?");
+		snprintf(pokemon->catchKey, sizeof(pokemon->catchKey), "%s", text(entry, "catchKey") ? text(entry, "catchKey") : "");
+	}
+
+	report(*count ? "Pick the Pokémon to move to the hub." : "The PC boxes are empty: put a Pokémon in a box in the game first.");
+	json_decref(answer);
+	return SYNC_OK;
+}
+
+SyncStatus syncEdit(const char* clientId, const u8* save, u32 size, bool allowSignIn, const char* withdraw, SyncEdit* edit) {
 	*edit = (SyncEdit){ 0 };
 
 	json_t* answer;
 	SyncStatus status;
-	long code = sendSave(clientId, save, size, allowSignIn, "game/save/edits", &answer, &status);
+	long code = sendSave(clientId, save, size, allowSignIn, "game/save/edits", withdraw, &answer, &status);
 	if (code != 200 || status != SYNC_OK) {
 		json_decref(answer);
 		return status;
@@ -532,6 +581,9 @@ SyncStatus syncEdit(const char* clientId, const u8* save, u32 size, bool allowSi
 	edit->notDelivered = (int)json_array_size(notDelivered);
 	edit->settled = (int)json_integer_value(json_object_get(answer, "settled"));
 	describeDelivered(delivered, edit->deliveredText, sizeof(edit->deliveredText));
+	json_t* withdrawn = json_object_get(answer, "withdrawn");
+	edit->withdrawn = (int)json_array_size(withdrawn);
+	describeNames(withdrawn, edit->withdrawnText, sizeof(edit->withdrawnText));
 
 	const char* content = text(answer, "content");
 	if (edit->changed) {
@@ -550,7 +602,7 @@ SyncStatus syncEdit(const char* clientId, const u8* save, u32 size, bool allowSi
 		edit->size = (u32)length;
 	}
 
-	report(edit->changed ? "PokeHub put Pokémon into the save." : "Sent. Nothing was waiting for this game.");
+	report(edit->changed ? "PokeHub changed the save." : "Sent. Nothing was waiting for this game.");
 	json_decref(answer);
 	return SYNC_OK;
 }
@@ -560,7 +612,7 @@ SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSi
 
 	json_t* answer;
 	SyncStatus status;
-	long code = sendSave(clientId, save, size, allowSignIn, "game/save/files", &answer, &status);
+	long code = sendSave(clientId, save, size, allowSignIn, "game/save/files", NULL, &answer, &status);
 
 	if (code == 200 && status == SYNC_OK) {
 		// PokeHub keeps one copy of each save: sending the same one again adds nothing.
