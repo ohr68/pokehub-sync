@@ -29,9 +29,11 @@
 #define BUTTON_Y 170
 #define BUTTON_HEIGHT 56
 #define SEND_X 12
-#define SEND_WIDTH 190
-#define SIGN_OUT_X 210
-#define SIGN_OUT_WIDTH 98
+#define SEND_WIDTH 116
+#define SEND_ALL_X 136
+#define SEND_ALL_WIDTH 92
+#define SIGN_OUT_X 236
+#define SIGN_OUT_WIDTH 72
 
 static C3D_RenderTarget* top;
 static C3D_RenderTarget* bottom;
@@ -81,9 +83,16 @@ static const char* shortName(const char* name) {
 }
 
 static void cardStatus(const UiState* state, int i, const char** text, u32* color) {
+	static char described[48];
+	const GameStatus* status = &state->status[i];
+
 	if (!state->games[i].game->supported) {
 		*text = "PokeHub doesn't read it yet";
 		*color = COLOR_AMBER;
+	} else if (status->result != SENT_NEVER && (state->signedIn[i] || status->result == SENT_FAILED)) {
+		statusDescribe(status, described, sizeof(described));
+		*text = described;
+		*color = status->result == SENT_FAILED ? COLOR_RED : COLOR_GREEN;
 	} else if (state->signedIn[i]) {
 		*text = "Signed in";
 		*color = COLOR_GREEN;
@@ -157,7 +166,7 @@ static void drawTop(const UiState* state) {
 static void drawButton(const char* label, const char* key, float x, float width, u32 color, bool enabled) {
 	drawRect(x, BUTTON_Y, width, BUTTON_HEIGHT, enabled ? color : COLOR_DISABLED);
 	u32 textColor = enabled ? COLOR_WHITE : COLOR_MUTED;
-	drawText(label, x + width / 2, BUTTON_Y + 10, 0.6f, textColor, C2D_AlignCenter, 0);
+	drawText(label, x + width / 2, BUTTON_Y + 12, 0.52f, textColor, C2D_AlignCenter, 0);
 	drawText(key, x + width / 2, BUTTON_Y + 34, 0.4f, textColor, C2D_AlignCenter, 0);
 }
 
@@ -235,7 +244,11 @@ static void drawBottom(const UiState* state) {
 	bool idle = state->panel != PANEL_BUSY;
 	bool canSend = idle && found->game->supported && state->networkReady;
 	bool canSignOut = idle && state->signedIn[state->selected];
+	bool anySignedIn = false;
+	for (int i = 0; i < state->count; i++) anySignedIn |= state->signedIn[i] && state->games[i].game->supported;
+
 	drawButton(state->panel == PANEL_BUSY ? "Sending..." : "Send", "A", SEND_X, SEND_WIDTH, COLOR_RED, canSend);
+	drawButton("Send all", "Y", SEND_ALL_X, SEND_ALL_WIDTH, COLOR_RED, idle && state->networkReady && anySignedIn);
 	drawButton("Sign out", "X", SIGN_OUT_X, SIGN_OUT_WIDTH, COLOR_RED_DARK, canSignOut);
 
 	drawText(state->server, BOTTOM_WIDTH / 2, 228, 0.34f, COLOR_DISABLED, C2D_AlignCenter, 0);
@@ -253,6 +266,7 @@ UiButton uiButtonAt(const UiState* state, touchPosition touch) {
 	(void)state;
 	if (touch.py < BUTTON_Y || touch.py >= BUTTON_Y + BUTTON_HEIGHT) return BUTTON_NONE;
 	if (touch.px >= SEND_X && touch.px < SEND_X + SEND_WIDTH) return BUTTON_SEND;
+	if (touch.px >= SEND_ALL_X && touch.px < SEND_ALL_X + SEND_ALL_WIDTH) return BUTTON_SEND_ALL;
 	if (touch.px >= SIGN_OUT_X && touch.px < SIGN_OUT_X + SIGN_OUT_WIDTH) return BUTTON_SIGN_OUT;
 	return BUTTON_NONE;
 }

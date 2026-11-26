@@ -385,7 +385,7 @@ static SyncStatus signInByCode(const char* clientId, char** accessToken) {
 }
 
 // An access token for the game: from the refresh token kept on the SD card, or by signing in.
-static SyncStatus signIn(const char* clientId, char** accessToken) {
+static SyncStatus signIn(const char* clientId, bool allowSignIn, char** accessToken) {
 	*accessToken = NULL;
 	char* refreshToken = loadRefreshToken(clientId);
 
@@ -410,16 +410,20 @@ static SyncStatus signIn(const char* clientId, char** accessToken) {
 		syncSignOut(clientId);
 	}
 
+	if (!allowSignIn) {
+		report("Needs a sign-in: send this game on its own to get a code.");
+		return SYNC_NEEDS_SIGN_IN;
+	}
 	return signInByCode(clientId, accessToken);
 }
 
 // ---- Upload --------------------------------------------------------------------------------
 
-SyncStatus syncSave(const char* clientId, const u8* save, u32 size, SyncFrame onFrame, bool* isNew) {
+SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, SyncFrame onFrame, bool* isNew) {
 	drawFrame = onFrame;
 	*isNew = false;
 	char* accessToken;
-	SyncStatus status = signIn(clientId, &accessToken);
+	SyncStatus status = signIn(clientId, allowSignIn, &accessToken);
 	if (status != SYNC_OK) return status;
 
 	report("Sending the save...");

@@ -9,6 +9,8 @@ typedef enum {
 	SYNC_OK,
 	SYNC_CANCELLED,
 	SYNC_FAILED,
+	// The game has no sign-in on this console, and asking for a code wasn't allowed.
+	SYNC_NEEDS_SIGN_IN,
 } SyncStatus;
 
 // The code to approve on another device, while a sign-in waits for it.
@@ -31,9 +33,10 @@ void syncExit(void);
 // The address requests go to, such as "http://192.168.0.100:5100/api/".
 const char* syncServer(void);
 
-// Sends a game's save to PokeHub as a new backup, signing in by code first when this console
-// has no sign-in for the game yet. `isNew` says whether PokeHub didn't have this save yet.
-SyncStatus syncSave(const char* clientId, const u8* save, u32 size, SyncFrame onFrame, bool* isNew);
+// Sends a game's save to PokeHub as a new backup. When this console has no sign-in for the game,
+// it signs in by code first if `allowSignIn`, or returns SYNC_NEEDS_SIGN_IN. `isNew` says whether
+// PokeHub didn't have this save yet.
+SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSignIn, SyncFrame onFrame, bool* isNew);
 
 // The latest progress or result, in a sentence.
 const char* syncMessage(void);

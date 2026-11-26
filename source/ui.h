@@ -5,6 +5,7 @@
 #include <3ds.h>
 
 #include "games.h"
+#include "status.h"
 #include "sync.h"
 
 #define TOP_WIDTH 400
@@ -25,6 +26,8 @@ typedef struct {
 	int selected;
 	// Per game: whether this console keeps a sign-in for it.
 	bool signedIn[MAX_GAMES];
+	// Per game: its last send.
+	GameStatus status[MAX_GAMES];
 	bool networkReady;
 	const char* server;
 
@@ -36,6 +39,7 @@ typedef struct {
 typedef enum {
 	BUTTON_NONE,
 	BUTTON_SEND,
+	BUTTON_SEND_ALL,
 	BUTTON_SIGN_OUT,
 } UiButton;
 

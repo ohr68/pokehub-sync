@@ -8,27 +8,33 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "games.h"
+#include "status.h"
 #include "sync.h"
 #include "ui.h"
 
 static UiState state;
 static char result[320];
+// Set when B is pressed during a send, so Send all stops before the next game.
+static bool cancelRequested;
 
-static void refreshSignIns(void) {
+static void refresh(void) {
 	for (int i = 0; i < state.count; i++) {
 		state.signedIn[i] = syncIsSignedIn(state.games[i].game->clientId);
+		state.status[i] = statusOf(state.games[i].game->clientId);
 	}
 }
 
 // Drawn while a send is under way: its progress, or the code to approve. B cancels.
 static bool onSyncFrame(void) {
 	hidScanInput();
+	if (hidKeysDown() & KEY_B) cancelRequested = true;
 	state.message = syncMessage();
 	state.signIn = syncPendingSignIn();
 	uiDraw(&state);
-	return (hidKeysDown() & KEY_B) != 0;
+	return cancelRequested;
 }
 
 static void finish(Panel panel, const char* format, ...) {
@@ -42,9 +48,10 @@ static void finish(Panel panel, const char* format, ...) {
 	state.signIn = NULL;
 }
 
-static void sendSelected(void) {
-	const FoundGame* found = &state.games[state.selected];
-	if (!found->game->supported || !state.networkReady) return;
+// Reads one game's save and sends it, recording how it went. Leaves the outcome in `result`.
+static SyncStatus sendGame(int index, bool allowSignIn) {
+	const FoundGame* found = &state.games[index];
+	const char* clientId = found->game->clientId;
 
 	state.panel = PANEL_BUSY;
 	state.message = "Reading the save...";
@@ -54,19 +61,71 @@ static void sendSelected(void) {
 	u8* save = NULL;
 	Result error = 0;
 	u32 size = readSave(found, &save, &error);
+	SyncStatus status = SYNC_FAILED;
 
 	if (size == 0) {
-		finish(PANEL_FAILED, "Could not read the save (error 0x%08lX).", error);
+		snprintf(result, sizeof(result), "Could not read the save (error 0x%08lX).", error);
 	} else if (size != found->game->saveSize) {
-		finish(PANEL_FAILED, "The save has %lu bytes, not the expected %lu: not sent.", size, found->game->saveSize);
+		snprintf(result, sizeof(result), "The save has %lu bytes, not the expected %lu: not sent.", size, found->game->saveSize);
 	} else {
 		bool isNew = false;
-		SyncStatus status = syncSave(found->game->clientId, save, size, onSyncFrame, &isNew);
-		finish(status == SYNC_OK ? PANEL_DONE : status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED, "%s", syncMessage());
+		status = syncSave(clientId, save, size, allowSignIn, onSyncFrame, &isNew);
+		snprintf(result, sizeof(result), "%s", syncMessage());
+		if (status == SYNC_OK) statusRecord(clientId, isNew ? SENT_NEW : SENT_SAME);
 	}
+	if (status == SYNC_FAILED) statusRecord(clientId, SENT_FAILED);
 
 	free(save);
-	refreshSignIns();
+	refresh();
+	return status;
+}
+
+static void sendSelected(void) {
+	const FoundGame* found = &state.games[state.selected];
+	if (!found->game->supported || !state.networkReady) return;
+
+	cancelRequested = false;
+	SyncStatus status = sendGame(state.selected, true);
+	finish(status == SYNC_OK ? PANEL_DONE : status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED, "%s", result);
+}
+
+// Every supported game this console is signed in to, one after another. Games without a sign-in
+// are listed rather than asking for several codes in a row.
+static void sendAll(void) {
+	if (!state.networkReady) return;
+
+	int sent = 0, failed = 0, tried = 0;
+	char needSignIn[160] = "";
+	cancelRequested = false;
+
+	for (int i = 0; i < state.count && !cancelRequested; i++) {
+		const PokemonGame* game = state.games[i].game;
+		if (!game->supported) continue;
+
+		if (!state.signedIn[i]) {
+			snprintf(needSignIn + strlen(needSignIn), sizeof(needSignIn) - strlen(needSignIn), "%s%s",
+				needSignIn[0] ? ", " : "", game->name + strlen("Pokémon "));
+			continue;
+		}
+
+		state.selected = i;
+		tried++;
+		SyncStatus status = sendGame(i, false);
+		if (status == SYNC_OK) sent++;
+		else if (status == SYNC_NEEDS_SIGN_IN) {
+			snprintf(needSignIn + strlen(needSignIn), sizeof(needSignIn) - strlen(needSignIn), "%s%s",
+				needSignIn[0] ? ", " : "", game->name + strlen("Pokémon "));
+		} else if (status == SYNC_FAILED) failed++;
+	}
+
+	if (cancelRequested) {
+		finish(PANEL_IDLE, "Cancelled after %d of %d.", sent, tried);
+		return;
+	}
+	finish(failed > 0 ? PANEL_FAILED : PANEL_DONE, "Sent %d of %d.%s%s%s%s",
+		sent, tried,
+		failed > 0 ? " Some failed: see their cards." : "",
+		needSignIn[0] ? " Needs a sign-in: " : "", needSignIn, needSignIn[0] ? "." : "");
 }
 
 static void signOutSelected(void) {
@@ -74,7 +133,7 @@ static void signOutSelected(void) {
 	if (!state.signedIn[state.selected]) return;
 
 	syncSignOut(found->game->clientId);
-	refreshSignIns();
+	refresh();
 	finish(PANEL_DONE, "Signed out. The next send asks for a new code.");
 }
 
@@ -103,7 +162,8 @@ int main(void) {
 	state.count = servicesReady ? findGames(games) : 0;
 	state.networkReady = servicesReady && syncInit();
 	state.server = syncServer();
-	refreshSignIns();
+	statusLoad();
+	refresh();
 
 	if (!servicesReady) {
 		finish(PANEL_FAILED, "Could not open the console's title list. Run this from the Homebrew Launcher, with custom firmware.");
@@ -126,12 +186,14 @@ int main(void) {
 			}
 
 			if ((down & KEY_A) || touched == BUTTON_SEND) sendSelected();
+			if ((down & KEY_Y) || touched == BUTTON_SEND_ALL) sendAll();
 			if ((down & KEY_X) || touched == BUTTON_SIGN_OUT) signOutSelected();
 		}
 
 		uiDraw(&state);
 	}
 
+	statusFree();
 	if (state.networkReady) syncExit();
 	freeGames(games, state.count);
 	if (servicesReady) {
