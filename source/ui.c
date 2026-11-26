@@ -43,6 +43,11 @@
 #define BACK_X 216
 #define BACK_WIDTH 92
 
+#define SHOP_TOP 40
+#define SHOP_CARD_WIDTH 92
+#define SHOP_CARD_HEIGHT 96
+#define SHOP_ROWS_SHOWN 2
+
 #define BOX_TOP 58
 #define BOX_CELL_WIDTH 64
 #define BOX_CELL_HEIGHT 36
@@ -187,13 +192,66 @@ static void drawBoxes(const UiState* state) {
 	}
 }
 
+const char* uiShopRefusal(const UiState* state) {
+	const ShopOffer* offer = &state->shop->offers[state->offer];
+	if (offer->stock == 0) return "Sold out.";
+	if (offer->kind == OFFER_ITEM && !state->takesItems) return "Items go into a game's bag: open the shop from Twin Embers or Emerald 3DS.";
+	if (offer->price > state->shop->balance) return "Not enough coins.";
+	return NULL;
+}
+
+// One offer: its picture, name, level or quantity, and price.
+static void drawOffer(const UiState* state, int i, float x, float y) {
+	const ShopOffer* offer = &state->shop->offers[i];
+	bool selected = i == state->offer;
+
+	if (selected) drawRect(x - 2, y - 2, SHOP_CARD_WIDTH + 4, SHOP_CARD_HEIGHT + 4, COLOR_RED);
+	drawRect(x, y, SHOP_CARD_WIDTH, SHOP_CARD_HEIGHT, selected ? COLOR_CARD_SELECTED : COLOR_CARD);
+
+	const Sprite* sprite = &state->sprites[i];
+	if (sprite->loaded) {
+		// Pokémon are 96×96, shown at 60; items are 30×30, shown at 45.
+		float scale = offer->kind == OFFER_POKEMON ? 0.625f : 1.5f;
+		float side = sprite->area.width * scale;
+		C2D_DrawImageAt(sprite->image, x + (SHOP_CARD_WIDTH - side) / 2, y + 2 + (60 - side) / 2, 0.5f, NULL, scale, scale);
+	}
+
+	char detail[24], price[24];
+	if (offer->kind == OFFER_POKEMON) {
+		snprintf(detail, sizeof(detail), "Lv %d%s", offer->level, offer->isShiny ? "  shiny" : "");
+	} else {
+		snprintf(detail, sizeof(detail), "x%d", offer->quantity);
+	}
+	snprintf(price, sizeof(price), offer->stock == 0 ? "Sold out" : "%d coins", offer->price);
+
+	drawText(offer->name, x + SHOP_CARD_WIDTH / 2, y + 60, 0.36f, COLOR_WHITE, C2D_AlignCenter, 0);
+	drawText(detail, x + 6, y + 77, 0.32f, offer->isShiny ? COLOR_AMBER : COLOR_MUTED, 0, 0);
+	drawText(price, x + SHOP_CARD_WIDTH - 6, y + 77, 0.32f, COLOR_GREEN, C2D_AlignRight, 0);
+}
+
+static void drawShop(const UiState* state) {
+	if (state->shop->count == 0) {
+		drawText("The shop has nothing for sale right now.", TOP_WIDTH / 2, 110, 0.5f, COLOR_MUTED, C2D_AlignCenter, 0);
+		return;
+	}
+
+	// Scrolls so the chosen offer's row is always shown.
+	int row = state->offer / SHOP_COLUMNS;
+	int firstRow = row < SHOP_ROWS_SHOWN ? 0 : row - SHOP_ROWS_SHOWN + 1;
+	for (int i = firstRow * SHOP_COLUMNS; i < state->shop->count; i++) {
+		int shown = i / SHOP_COLUMNS - firstRow;
+		if (shown >= SHOP_ROWS_SHOWN) break;
+		drawOffer(state, i, 8 + (i % SHOP_COLUMNS) * (SHOP_CARD_WIDTH + 6), SHOP_TOP + shown * (SHOP_CARD_HEIGHT + 4));
+	}
+}
+
 static void drawTop(const UiState* state) {
 	C2D_TargetClear(top, COLOR_BACKGROUND);
 	C2D_SceneBegin(top);
 
 	drawRect(0, 0, TOP_WIDTH, HEADER_HEIGHT, COLOR_RED);
 	drawText("PokeHub Sync", 12, 6, 0.62f, COLOR_WHITE, 0, 0);
-	drawText("START: exit", TOP_WIDTH - 12, 10, 0.42f, COLOR_WHITE, C2D_AlignRight, 0);
+	drawText(state->shop ? "B: back   START: exit" : "SELECT: shop   START: exit", TOP_WIDTH - 12, 10, 0.42f, COLOR_WHITE, C2D_AlignRight, 0);
 
 	if (state->panel == PANEL_BUSY && state->signIn) {
 		drawSignInTop(state->signIn);
@@ -202,6 +260,11 @@ static void drawTop(const UiState* state) {
 
 	if (state->panel == PANEL_BOXES) {
 		drawBoxes(state);
+		return;
+	}
+
+	if (state->panel == PANEL_SHOP || state->panel == PANEL_SHOP_CONFIRM || (state->panel == PANEL_BUSY && state->shop)) {
+		drawShop(state);
 		return;
 	}
 
@@ -293,6 +356,36 @@ static void drawBottom(const UiState* state) {
 	const FoundGame* found = &state->games[state->selected];
 	drawText(found->game->name, 12, 10, 0.6f, COLOR_WHITE, 0, 0);
 
+	if ((state->panel == PANEL_SHOP || state->panel == PANEL_SHOP_CONFIRM) && state->shop) {
+		char coins[48];
+		snprintf(coins, sizeof(coins), "%ld coins", state->shop->balance);
+		drawText(coins, BOTTOM_WIDTH - 12, 12, 0.5f, COLOR_GREEN, C2D_AlignRight, 0);
+
+		const char* refusal = state->shop->count ? uiShopRefusal(state) : "Nothing for sale.";
+		const ShopOffer* offer = &state->shop->offers[state->offer];
+		char question[200];
+		if (state->panel == PANEL_SHOP_CONFIRM) {
+			if (offer->kind == OFFER_ITEM) {
+				snprintf(question, sizeof(question), "Buy %s x%d for %d coins? It goes into %s on its next send.",
+					offer->name, offer->quantity, offer->price, found->game->name);
+			} else {
+				snprintf(question, sizeof(question), "Buy %s (level %d%s) for %d coins? It goes to your hub.",
+					offer->name, offer->level, offer->isShiny ? ", shiny" : "", offer->price);
+			}
+			drawText(question, 12, 42, 0.5f, COLOR_WHITE, 0, BOTTOM_WIDTH - 24);
+			drawButton("Buy", "A", MOVE_X, MOVE_WIDTH, COLOR_RED, true);
+			drawButton("Cancel", "B", BACK_X, BACK_WIDTH, COLOR_RED_DARK, true);
+			return;
+		}
+
+		const char* message = state->message ? state->message : "D-Pad: choose   A: buy";
+		drawText(message, 12, 42, 0.48f, state->panel == PANEL_SHOP && state->message ? COLOR_GREEN : COLOR_MUTED, 0, BOTTOM_WIDTH - 24);
+		if (refusal) drawText(refusal, 12, 120, 0.42f, COLOR_AMBER, 0, BOTTOM_WIDTH - 24);
+		drawButton("Buy", "A", MOVE_X, MOVE_WIDTH, COLOR_RED, refusal == NULL);
+		drawButton("Back", "B", BACK_X, BACK_WIDTH, COLOR_RED_DARK, true);
+		return;
+	}
+
 	if (state->panel == PANEL_BOXES) {
 		drawText("Pick the Pokémon to move to the hub. They leave the game's save, which is backed up first.",
 			12, 42, 0.48f, COLOR_MUTED, 0, BOTTOM_WIDTH - 24);
@@ -346,6 +439,11 @@ void uiDraw(const UiState* state) {
 
 UiButton uiButtonAt(const UiState* state, touchPosition touch) {
 	if (touch.py < BUTTON_Y || touch.py >= BUTTON_Y + BUTTON_HEIGHT) return BUTTON_NONE;
+	if (state->panel == PANEL_SHOP || state->panel == PANEL_SHOP_CONFIRM) {
+		if (touch.px >= MOVE_X && touch.px < MOVE_X + MOVE_WIDTH) return BUTTON_BUY;
+		if (touch.px >= BACK_X && touch.px < BACK_X + BACK_WIDTH) return BUTTON_BACK;
+		return BUTTON_NONE;
+	}
 	if (state->panel == PANEL_BOXES) {
 		if (touch.px >= MOVE_X && touch.px < MOVE_X + MOVE_WIDTH) return BUTTON_MOVE;
 		if (touch.px >= BACK_X && touch.px < BACK_X + BACK_WIDTH) return BUTTON_BACK;

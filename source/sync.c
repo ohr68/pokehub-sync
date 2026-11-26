@@ -8,6 +8,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -534,6 +535,22 @@ static void describeNames(json_t* list, char* out, size_t size) {
 	}
 }
 
+// "Poké Ball x10, Rare Candy": items from PokeHub's answer.
+static void describeItems(json_t* list, char* out, size_t size) {
+	size_t used = 0;
+	out[0] = '\0';
+	size_t i;
+	json_t* entry;
+	json_array_foreach(list, i, entry) {
+		int quantity = (int)json_integer_value(json_object_get(entry, "quantity"));
+		const char* name = text(entry, "name") ? text(entry, "name") : "?";
+		used += quantity > 1
+			? snprintf(out + used, used < size ? size - used : 0, "%s%s x%d", i ? ", " : "", name, quantity)
+			: snprintf(out + used, used < size ? size - used : 0, "%s%s", i ? ", " : "", name);
+		if (used >= size) break;
+	}
+}
+
 SyncStatus syncReadBoxes(const char* clientId, const u8* save, u32 size, bool allowSignIn, BoxPokemon* out, int* count) {
 	*count = 0;
 
@@ -584,6 +601,10 @@ SyncStatus syncEdit(const char* clientId, const u8* save, u32 size, bool allowSi
 	json_t* withdrawn = json_object_get(answer, "withdrawn");
 	edit->withdrawn = (int)json_array_size(withdrawn);
 	describeNames(withdrawn, edit->withdrawnText, sizeof(edit->withdrawnText));
+	json_t* items = json_object_get(answer, "items");
+	edit->items = (int)json_array_size(items);
+	describeItems(items, edit->itemsText, sizeof(edit->itemsText));
+	snprintf(edit->editId, sizeof(edit->editId), "%s", text(answer, "editId") ? text(answer, "editId") : "");
 
 	const char* content = text(answer, "content");
 	if (edit->changed) {
@@ -625,4 +646,228 @@ SyncStatus syncSave(const char* clientId, const u8* save, u32 size, bool allowSi
 
 	json_decref(answer);
 	return status;
+}
+
+SyncStatus syncUndoEdit(const char* clientId, const char* editId) {
+	char* accessToken;
+	SyncStatus status = signIn(clientId, false, &accessToken);
+	if (status != SYNC_OK) {
+		free(accessToken);
+		return status;
+	}
+
+	char path[96];
+	snprintf(path, sizeof(path), "game/save/edits/%s/unwritten", editId);
+	json_t* answer;
+	json_t* body = json_object();
+	long code = request(path, body, NULL, accessToken, &answer);
+	json_decref(body);
+	json_decref(answer);
+	free(accessToken);
+	return code == 204 ? SYNC_OK : SYNC_FAILED;
+}
+
+// ---- Shop ----------------------------------------------------------------------------------
+
+#define SPRITE_DIR APP_DIR "/sprites"
+
+// A file from PokeHub, saved as is (a picture). True when it was saved.
+static bool download(const char* path, const char* file) {
+	CURL* curl = curl_easy_init();
+	if (!curl) return false;
+
+	char url[512];
+	snprintf(url, sizeof(url), "%s%s", server, path);
+	Buffer body = { 0 };
+	curl_easy_setopt(curl, CURLOPT_URL, url);
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, onBody);
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+	curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, onProgress);
+	curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+
+	long status = 0;
+	bool saved = false;
+	if (curl_easy_perform(curl) == CURLE_OK) {
+		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+		FILE* out = status == 200 && body.size > 0 ? fopen(file, "wb") : NULL;
+		if (out) {
+			saved = fwrite(body.data, 1, body.size, out) == body.size;
+			saved = fclose(out) == 0 && saved;
+			if (!saved) remove(file);
+		}
+	}
+
+	free(body.data);
+	curl_easy_cleanup(curl);
+	return saved;
+}
+
+// PokéAPI's name for an item's picture: "Poké Ball" is poke-ball.
+static void itemSlug(const char* name, char* out, size_t size) {
+	size_t o = 0;
+	for (const unsigned char* c = (const unsigned char*)name; *c && o + 1 < size; c++) {
+		if (c[0] == 0xC3 && c[1] == 0xA9) { // é
+			out[o++] = 'e';
+			c++;
+		} else if (*c == ' ') {
+			out[o++] = '-';
+		} else if (*c < 0x80) {
+			out[o++] = (char)tolower(*c);
+		}
+	}
+	out[o] = '\0';
+}
+
+// The picture for an offer, fetched once into the SD card's cache.
+static void fetchSprite(ShopOffer* offer) {
+	char path[128], name[64];
+	if (offer->kind == OFFER_POKEMON) {
+		snprintf(name, sizeof(name), "pokemon-%d%s.png", offer->speciesId, offer->isShiny ? "-shiny" : "");
+		snprintf(path, sizeof(path), "pokedex/species/%d/sprite%s", offer->speciesId, offer->isShiny ? "?shiny=true" : "");
+	} else {
+		char slug[48];
+		itemSlug(offer->name, slug, sizeof(slug));
+		snprintf(name, sizeof(name), "item-%s.png", slug);
+		snprintf(path, sizeof(path), "pokedex/species/items/%s/sprite", slug);
+	}
+	snprintf(offer->spritePath, sizeof(offer->spritePath), SPRITE_DIR "/%s", name);
+
+	struct stat info;
+	if (stat(offer->spritePath, &info) == 0 && info.st_size > 0) return;
+	if (!download(path, offer->spritePath)) offer->spritePath[0] = '\0';
+}
+
+// The species name as the game shows it, from PokéAPI's (mr-mime is MR. MIME).
+static void displayName(const char* species, char* out, size_t size) {
+	size_t o = 0;
+	for (const char* c = species; *c && o + 1 < size; c++) out[o++] = *c == '-' ? ' ' : (char)toupper((unsigned char)*c);
+	out[o] = '\0';
+}
+
+static int stockOf(json_t* entry) {
+	json_t* stock = json_object_get(entry, "stock");
+	return json_is_integer(stock) ? (int)json_integer_value(stock) : -1;
+}
+
+static long getJson(const char* path, const char* accessToken, json_t** answer) {
+	return request(path, NULL, NULL, accessToken, answer);
+}
+
+SyncStatus syncLoadShop(const char* clientId, ShopData* shop) {
+	memset(shop, 0, sizeof(*shop));
+
+	char* accessToken;
+	SyncStatus status = signIn(clientId, true, &accessToken);
+	if (cancelled) status = SYNC_CANCELLED;
+	if (status != SYNC_OK) {
+		free(accessToken);
+		return status;
+	}
+
+	report("Opening the shop...");
+	json_t *wallet = NULL, *pokemon = NULL, *items = NULL, *save = NULL;
+	long codes[4] = {
+		getJson("economy/me/wallet", accessToken, &wallet),
+		getJson("economy/shop", accessToken, &pokemon),
+		getJson("economy/shop/items", accessToken, &items),
+		getJson("game/save", accessToken, &save),
+	};
+	free(accessToken);
+
+	status = SYNC_OK;
+	for (int i = 0; i < 4; i++) {
+		if (codes[i] != 200) status = SYNC_FAILED;
+	}
+	if (status == SYNC_OK) {
+		shop->balance = (long)json_integer_value(json_object_get(wallet, "balance"));
+		snprintf(shop->gameId, sizeof(shop->gameId), "%s", text(save, "gameId") ? text(save, "gameId") : "");
+
+		size_t i;
+		json_t* entry;
+		json_array_foreach(pokemon, i, entry) {
+			if (shop->count >= MAX_OFFERS) break;
+			ShopOffer* offer = &shop->offers[shop->count++];
+			offer->kind = OFFER_POKEMON;
+			snprintf(offer->id, sizeof(offer->id), "%s", text(entry, "id") ? text(entry, "id") : "");
+			displayName(text(entry, "speciesName") ? text(entry, "speciesName") : "?", offer->name, sizeof(offer->name));
+			offer->speciesId = (int)json_integer_value(json_object_get(entry, "speciesId"));
+			offer->level = (int)json_integer_value(json_object_get(entry, "level"));
+			offer->isShiny = json_is_true(json_object_get(entry, "isShiny"));
+			offer->price = (int)json_integer_value(json_object_get(entry, "price"));
+			offer->stock = stockOf(entry);
+		}
+		json_array_foreach(items, i, entry) {
+			if (shop->count >= MAX_OFFERS) break;
+			ShopOffer* offer = &shop->offers[shop->count++];
+			offer->kind = OFFER_ITEM;
+			snprintf(offer->id, sizeof(offer->id), "%s", text(entry, "id") ? text(entry, "id") : "");
+			snprintf(offer->name, sizeof(offer->name), "%s", text(entry, "itemName") ? text(entry, "itemName") : "?");
+			offer->quantity = (int)json_integer_value(json_object_get(entry, "quantity"));
+			offer->price = (int)json_integer_value(json_object_get(entry, "price"));
+			offer->stock = stockOf(entry);
+		}
+
+		mkdir(SPRITE_DIR, 0777);
+		for (int o = 0; o < shop->count && !cancelled; o++) {
+			report("Fetching pictures (%d of %d)...", o + 1, shop->count);
+			fetchSprite(&shop->offers[o]);
+		}
+		report(shop->count ? "Pick something to buy." : "The shop has nothing for sale right now.");
+	} else {
+		for (int i = 0; i < 4 && status == SYNC_FAILED; i++) {
+			if (codes[i] != 200) {
+				reportError(codes[i], i == 0 ? wallet : i == 1 ? pokemon : i == 2 ? items : save);
+				break;
+			}
+		}
+	}
+
+	json_decref(wallet);
+	json_decref(pokemon);
+	json_decref(items);
+	json_decref(save);
+	if (cancelled) return SYNC_CANCELLED;
+	return status;
+}
+
+SyncStatus syncBuy(const char* clientId, const ShopOffer* offer, const char* gameId, long* balance) {
+	char* accessToken;
+	SyncStatus status = signIn(clientId, false, &accessToken);
+	if (status != SYNC_OK) {
+		free(accessToken);
+		return status;
+	}
+
+	report("Buying...");
+	char path[96];
+	json_t* body;
+	if (offer->kind == OFFER_ITEM) {
+		snprintf(path, sizeof(path), "economy/shop/items/%s/buy", offer->id);
+		body = json_pack("{s:s}", "gameId", gameId);
+	} else {
+		snprintf(path, sizeof(path), "economy/shop/%s/buy", offer->id);
+		body = json_object();
+	}
+
+	json_t* answer;
+	long code = request(path, body, NULL, accessToken, &answer);
+	json_decref(body);
+	free(accessToken);
+
+	if (code == 200) {
+		*balance = (long)json_integer_value(json_object_get(answer, "balance"));
+		if (offer->kind == OFFER_ITEM) {
+			report("Bought. It goes into the game on its next send.");
+		} else {
+			report("Bought. It's in your hub: move it into a game from PokeHub.");
+		}
+	} else {
+		reportError(code, answer);
+	}
+
+	json_decref(answer);
+	return code == 200 ? SYNC_OK : SYNC_FAILED;
 }

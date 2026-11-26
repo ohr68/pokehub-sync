@@ -51,7 +51,53 @@ typedef struct {
 	// Taken out to the hub, such as "CATERPIE, BLAZE".
 	int withdrawn;
 	char withdrawnText[160];
+	// Shop items put into the bag, such as "Poké Ball x10".
+	int items;
+	char itemsText[160];
+	// The edit, to report with syncUndoEdit() if the save can't be written.
+	char editId[40];
 } SyncEdit;
+
+// The save PokeHub edited couldn't be written: everything it moved goes back right away.
+SyncStatus syncUndoEdit(const char* clientId, const char* editId);
+
+// ---- Shop ----------------------------------------------------------------------------------
+
+typedef enum { OFFER_POKEMON, OFFER_ITEM } OfferKind;
+
+// Something the shop sells, with its picture cached on the SD card.
+typedef struct {
+	OfferKind kind;
+	char id[40];
+	// As the game shows it: POKé BALL, SQUIRTLE.
+	char name[32];
+	int speciesId;
+	int level;
+	bool isShiny;
+	// For an item: how many come in one purchase, and its bag pocket.
+	int quantity;
+	int price;
+	// -1 when there's no limit.
+	int stock;
+	char spritePath[96];
+} ShopOffer;
+
+#define MAX_OFFERS 48
+
+typedef struct {
+	long balance;
+	// The game the shop was opened from, which gets the items bought.
+	char gameId[40];
+	ShopOffer offers[MAX_OFFERS];
+	int count;
+} ShopData;
+
+// The wallet and the shop's offers, signed in as the game; pictures are fetched from PokeHub
+// into sdmc:/3ds/pokehub-sync/sprites/ when they aren't there yet.
+SyncStatus syncLoadShop(const char* clientId, ShopData* shop);
+
+// Buys an offer; items go to `gameId`. The new balance is in `balance`.
+SyncStatus syncBuy(const char* clientId, const ShopOffer* offer, const char* gameId, long* balance);
 
 // Sends a game's save to PokeHub, which backs it up, takes out the PC box Pokémon listed in
 // `withdraw` (catch keys separated by commas, or NULL) for the hub, and puts in the Pokémon

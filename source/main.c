@@ -22,7 +22,7 @@ static char result[512];
 // The send under way, on a worker thread so the screens keep drawing. The worker only reads the
 // game list and writes `job`; the drawing thread reads `job.current` while it runs, and the rest
 // once it's joined.
-typedef enum { JOB_NONE, JOB_SEND, JOB_SEND_ALL, JOB_BOXES, JOB_WITHDRAW } JobKind;
+typedef enum { JOB_NONE, JOB_SEND, JOB_SEND_ALL, JOB_BOXES, JOB_WITHDRAW, JOB_SHOP, JOB_BUY } JobKind;
 
 static struct {
 	JobKind kind;
@@ -39,6 +39,12 @@ static BoxPokemon boxPokemon[MAX_BOX_POKEMON];
 static bool picked[MAX_BOX_POKEMON];
 static int boxCount;
 static char withdrawKeys[MAX_BOX_POKEMON * 24];
+
+// The shop, opened from the selected game, and its offers' pictures. The worker fills `shop`
+// (and the balance after a purchase); the pictures are decoded on the drawing thread.
+static ShopData shop;
+static Sprite sprites[MAX_OFFERS];
+static long boughtBalance;
 
 // What the screens show while it runs, copied from the worker each frame.
 static char liveMessage[256];
@@ -83,10 +89,10 @@ static SyncStatus editGame(const FoundGame* found, const u8* save, u32 size, boo
 		return SYNC_OK;
 	}
 
-	// Past this point PokeHub has recorded the change. Not writing is still safe: the next send
-	// shows the game never got it, and PokeHub puts every Pokémon back where the save says.
+	// Past this point PokeHub has recorded the change; not writing it is undone right away.
 	if (syncCancelled()) {
 		free(edit.content);
+		if (edit.editId[0]) syncUndoEdit(clientId, edit.editId);
 		snprintf(result, sizeof(result), "Cancelled. The save wasn't changed.");
 		return SYNC_CANCELLED;
 	}
@@ -101,6 +107,7 @@ static SyncStatus editGame(const FoundGame* found, const u8* save, u32 size, boo
 			size_t used = snprintf(result, sizeof(result), "Done.");
 			if (edit.withdrawn) used += snprintf(result + used, sizeof(result) - used, " To the hub: %s.", edit.withdrawnText);
 			if (edit.delivered) used += snprintf(result + used, sizeof(result) - used, " Into the PC: %s.", edit.deliveredText);
+			if (edit.items) used += snprintf(result + used, sizeof(result) - used, " Into the bag: %s.", edit.itemsText);
 			snprintf(result + used, sizeof(result) - used, " The old save is backed up on the SD card.");
 			statusRecord(clientId, SENT_NEW);
 			return SYNC_OK;
@@ -115,6 +122,9 @@ static SyncStatus editGame(const FoundGame* found, const u8* save, u32 size, boo
 			snprintf(result, sizeof(result), "Couldn't write the save; the game still has its old one. PokeHub sorts it out on the next send.");
 			break;
 	}
+	// The game kept its old save: PokeHub puts back what it moved right away (the next send
+	// would too, except for shop items).
+	if (written != WRITE_RESTORE_FAILED && edit.editId[0]) syncUndoEdit(clientId, edit.editId);
 	statusRecord(clientId, SENT_FAILED);
 	return SYNC_FAILED;
 }
@@ -212,11 +222,29 @@ static Panel readBoxes(int index) {
 	return boxCount > 0 ? PANEL_BOXES : PANEL_DONE;
 }
 
+static Panel openShop(int index) {
+	SyncStatus status = syncLoadShop(state.games[index].game->clientId, &shop);
+	syncCopyMessage(result, sizeof(result));
+	return status == SYNC_OK ? PANEL_SHOP : status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED;
+}
+
+static Panel buyOffer(int index) {
+	SyncStatus status = syncBuy(state.games[index].game->clientId, &shop.offers[state.offer], shop.gameId, &boughtBalance);
+	syncCopyMessage(result, sizeof(result));
+	return status == SYNC_OK ? PANEL_SHOP : PANEL_FAILED;
+}
+
 static void runJob(void* argument) {
 	(void)argument;
 	SyncStatus status;
 
 	switch (job.kind) {
+		case JOB_SHOP:
+			job.outcome = openShop(job.current);
+			break;
+		case JOB_BUY:
+			job.outcome = buyOffer(job.current);
+			break;
 		case JOB_SEND:
 		case JOB_WITHDRAW:
 			status = sendGame(job.current, true, job.kind == JOB_WITHDRAW ? withdrawKeys : NULL);
@@ -270,9 +298,28 @@ static void followJob(void) {
 
 	threadJoin(job.thread, U64_MAX);
 	threadFree(job.thread);
+	JobKind finished = job.kind;
 	job.kind = JOB_NONE;
 	refresh();
 	finish(job.outcome, "%s", result);
+
+	if (finished == JOB_SHOP && job.outcome == PANEL_SHOP) {
+		state.shop = &shop;
+		state.sprites = sprites;
+		state.offer = 0;
+		state.takesItems = state.games[state.selected].game->sdSavePath != NULL;
+		state.message = NULL;
+	} else if (finished == JOB_BUY) {
+		if (job.outcome == PANEL_SHOP) {
+			shop.balance = boughtBalance;
+			if (shop.offers[state.offer].stock > 0) shop.offers[state.offer].stock--;
+		} else {
+			// A refused purchase is shown in the shop, which stays open.
+			state.panel = PANEL_SHOP;
+		}
+	} else if (finished == JOB_SHOP) {
+		state.shop = NULL;
+	}
 
 	if (job.outcome == PANEL_BOXES) {
 		// Opens on the first box with a Pokémon, nothing picked.
@@ -286,6 +333,50 @@ static void followJob(void) {
 		for (int i = 0; i < boxCount; i++) {
 			if (boxPokemon[i].box - 1 < state.box) state.box = boxPokemon[i].box - 1;
 		}
+	}
+}
+
+static void closeShop(void) {
+	for (int i = 0; i < MAX_OFFERS; i++) spriteFree(&sprites[i]);
+	state.shop = NULL;
+	state.panel = PANEL_IDLE;
+	state.message = NULL;
+}
+
+// Decodes one offer's picture per frame, so the shop opens at once and fills in.
+static void loadNextSprite(void) {
+	for (int i = 0; i < shop.count; i++) {
+		if (sprites[i].loaded || !shop.offers[i].spritePath[0]) continue;
+		if (!spriteLoad(&sprites[i], shop.offers[i].spritePath)) shop.offers[i].spritePath[0] = '\0';
+		return;
+	}
+}
+
+// In the shop: the D-pad chooses, A buys (after a question), B goes back.
+static void useShop(u32 down, UiButton touched) {
+	if (state.panel == PANEL_SHOP_CONFIRM) {
+		if ((down & KEY_A) || touched == BUTTON_BUY) {
+			startJob(JOB_BUY);
+		} else if ((down & KEY_B) || touched == BUTTON_BACK) {
+			state.panel = PANEL_SHOP;
+		}
+		return;
+	}
+
+	int next = state.offer;
+	if (down & KEY_RIGHT) next++;
+	if (down & KEY_LEFT) next--;
+	if (down & KEY_DOWN) next += SHOP_COLUMNS;
+	if (down & KEY_UP) next -= SHOP_COLUMNS;
+	if (next >= 0 && next < shop.count && next != state.offer) {
+		state.offer = next;
+		state.message = NULL;
+	}
+
+	if (((down & KEY_A) || touched == BUTTON_BUY) && shop.count > 0 && !uiShopRefusal(&state)) {
+		state.panel = PANEL_SHOP_CONFIRM;
+	} else if ((down & KEY_B) || touched == BUTTON_BACK) {
+		closeShop();
 	}
 }
 
@@ -331,6 +422,10 @@ static void stopJob(void) {
 
 static void sendSelected(void) {
 	if (state.games[state.selected].game->supported) startJob(JOB_SEND);
+}
+
+static void shopSelected(void) {
+	if (state.games[state.selected].game->supported) startJob(JOB_SHOP);
 }
 
 static void toHubSelected(void) {
@@ -409,7 +504,17 @@ int main(void) {
 				continue;
 			}
 
+			if (state.shop && (state.panel == PANEL_SHOP || state.panel == PANEL_SHOP_CONFIRM ||
+					state.panel == PANEL_DONE || state.panel == PANEL_FAILED)) {
+				if (state.panel != PANEL_SHOP_CONFIRM) state.panel = PANEL_SHOP;
+				loadNextSprite();
+				useShop(down, touched);
+				uiDraw(&state);
+				continue;
+			}
+
 			move(down);
+			if (down & KEY_SELECT) shopSelected();
 			if ((down & KEY_R) || touched == BUTTON_TO_HUB) toHubSelected();
 			if ((down & KEY_A) || touched == BUTTON_SEND) sendSelected();
 			if ((down & KEY_Y) || touched == BUTTON_SEND_ALL) startJob(JOB_SEND_ALL);
@@ -420,6 +525,7 @@ int main(void) {
 	}
 
 	stopJob();
+	for (int i = 0; i < MAX_OFFERS; i++) spriteFree(&sprites[i]);
 	statusFree();
 	if (state.networkReady) syncExit();
 	freeGames(games, state.count);

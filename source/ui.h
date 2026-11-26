@@ -5,6 +5,7 @@
 #include <3ds.h>
 
 #include "games.h"
+#include "sprites.h"
 #include "status.h"
 #include "sync.h"
 
@@ -20,6 +21,9 @@ typedef enum {
 	PANEL_FAILED,
 	// Picking PC box Pokémon to move to the hub.
 	PANEL_BOXES,
+	// The shop, and the question before buying.
+	PANEL_SHOP,
+	PANEL_SHOP_CONFIRM,
 } Panel;
 
 typedef struct {
@@ -47,6 +51,13 @@ typedef struct {
 	int pickedCount;
 	int box;
 	int cursor;
+
+	// The shop: its offers and their pictures, the one chosen, and whether the game it was opened
+	// from can take items.
+	const ShopData* shop;
+	const Sprite* sprites;
+	int offer;
+	bool takesItems;
 } UiState;
 
 typedef enum {
@@ -58,7 +69,15 @@ typedef enum {
 	// On the box screen.
 	BUTTON_MOVE,
 	BUTTON_BACK,
+	// In the shop.
+	BUTTON_BUY,
 } UiButton;
+
+// A row of the shop holds this many offers.
+#define SHOP_COLUMNS 4
+
+// Why the chosen offer can't be bought, or NULL when it can.
+const char* uiShopRefusal(const UiState* state);
 
 bool uiInit(void);
 void uiExit(void);
