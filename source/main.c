@@ -18,7 +18,8 @@ typedef struct {
 	const char* name;
 	// The game's client in PokeHub: "game-" and the slug it was registered with.
 	const char* clientId;
-	// Whether PokeHub reads this game's saves yet (Gen 7 does; Gen 6 waits on its phase).
+	// Whether PokeHub reads this game's saves yet (X, Y and Gen 7 do; Omega Ruby and Alpha
+	// Sapphire wait on their phase).
 	bool supported;
 	// The size of the game's "main" save file, as a check that the right file was read.
 	u32 saveSize;
@@ -26,8 +27,8 @@ typedef struct {
 
 // The games' title ids (all start with 00040000), as the console lists them.
 static const PokemonGame POKEMON_GAMES[] = {
-	{ 0x00055D00, "Pokemon X", "game-pokemon-x", false, 0x65600 },
-	{ 0x00055E00, "Pokemon Y", "game-pokemon-y", false, 0x65600 },
+	{ 0x00055D00, "Pokemon X", "game-pokemon-x", true, 0x65600 },
+	{ 0x00055E00, "Pokemon Y", "game-pokemon-y", true, 0x65600 },
 	{ 0x0011C400, "Pokemon Omega Ruby", "game-pokemon-omega-ruby", false, 0x76000 },
 	{ 0x0011C500, "Pokemon Alpha Sapphire", "game-pokemon-alpha-sapphire", false, 0x76000 },
 	{ 0x00164800, "Pokemon Sun", "game-pokemon-sun", true, 0x6BE00 },
