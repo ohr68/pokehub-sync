@@ -4,6 +4,7 @@
 #include <jansson.h>
 #include <malloc.h>
 #include <mbedtls/sha256.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,33 @@
 static u32* socBuffer;
 static bool psReady;
 static char server[256] = DEFAULT_SERVER;
+
+// What the screens show: the latest progress or result, and the code while one is pending.
+static char message[256];
+static SyncSignInCode signInCode;
+static bool signInPending;
+static SyncFrame drawFrame;
+
+static void report(const char* format, ...) {
+	va_list args;
+	va_start(args, format);
+	vsnprintf(message, sizeof(message), format, args);
+	va_end(args);
+}
+
+// Draws a frame (so the screen shows the latest message before a blocking request), and says
+// whether the player cancelled.
+static bool frame(void) {
+	return drawFrame ? drawFrame() : false;
+}
+
+const char* syncMessage(void) {
+	return message;
+}
+
+const SyncSignInCode* syncPendingSignIn(void) {
+	return signInPending ? &signInCode : NULL;
+}
 
 // ---- Setup ---------------------------------------------------------------------------------
 
@@ -160,7 +188,7 @@ static long request(const char* path, json_t* json, const SaveUpload* upload, co
 		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 		if (body.size > 0) *answer = json_loadb(body.data, body.size, 0, NULL);
 	} else {
-		printf("Network error: %s\n", curl_easy_strerror(result));
+		report("Can't reach PokeHub at %s (%s).", server, curl_easy_strerror(result));
 	}
 
 	free(body.data);
@@ -182,11 +210,11 @@ static bool isError(json_t* answer, const char* code) {
 	return title && strcmp(title, code) == 0;
 }
 
-static void printError(long status, json_t* answer) {
-	if (status < 0) return; // Already printed by request().
+static void reportError(long status, json_t* answer) {
+	if (status < 0) return; // Already reported by request().
 
 	const char* detail = text(answer, "detail");
-	printf("PokeHub answered %ld.\n%s\n", status, detail ? detail : "");
+	report("PokeHub answered %ld. %s", status, detail ? detail : "");
 }
 
 // ---- Sign-in by code -----------------------------------------------------------------------
@@ -259,10 +287,11 @@ void syncSignOut(const char* clientId) {
 	remove(path);
 }
 
-static void wait(void) {
-	gfxFlushBuffers();
-	gfxSwapBuffers();
-	gspWaitForVBlank();
+bool syncIsSignedIn(const char* clientId) {
+	char path[128];
+	tokenPath(clientId, path, sizeof(path));
+	struct stat info;
+	return stat(path, &info) == 0 && info.st_size > 0;
 }
 
 // Takes the tokens from PokeHub's answer: the refresh token is kept on the SD card, the access
@@ -281,7 +310,7 @@ static char* keepTokens(const char* clientId, json_t* answer) {
 static SyncStatus signInByCode(const char* clientId, char** accessToken) {
 	char verifier[64], challenge[64];
 	if (!makePkce(verifier, challenge)) {
-		printf("Could not make the sign-in's\nrandom key.\n");
+		report("Could not make the sign-in's random key.");
 		return SYNC_FAILED;
 	}
 
@@ -291,7 +320,7 @@ static SyncStatus signInByCode(const char* clientId, char** accessToken) {
 	json_decref(body);
 
 	if (status != 200) {
-		printError(status, answer);
+		reportError(status, answer);
 		json_decref(answer);
 		return SYNC_FAILED;
 	}
@@ -301,11 +330,14 @@ static SyncStatus signInByCode(const char* clientId, char** accessToken) {
 	int expiresIn = json_integer_value(json_object_get(answer, "expiresIn"));
 	if (interval < 1) interval = 5;
 
-	consoleClear();
-	printf("Sign in to PokeHub\n\n");
-	printf("On another device, open:\n\n%s\n\n", text(answer, "verificationUri"));
-	printf("and enter the code:\n\n      \x1b[1m%s\x1b[0m\n\n", text(answer, "userCode"));
-	printf("Waiting for you to approve...\n\nB: cancel\n");
+	const char* userCode = text(answer, "userCode");
+	const char* uri = text(answer, "verificationUri");
+	const char* uriComplete = text(answer, "verificationUriComplete");
+	snprintf(signInCode.userCode, sizeof(signInCode.userCode), "%s", userCode ? userCode : "");
+	snprintf(signInCode.verificationUri, sizeof(signInCode.verificationUri), "%s", uri ? uri : "");
+	snprintf(signInCode.verificationUriComplete, sizeof(signInCode.verificationUriComplete), "%s", uriComplete ? uriComplete : "");
+	signInPending = true;
+	report("Waiting for you to approve...");
 	json_decref(answer);
 
 	u64 deadline = osGetTime() + (u64)expiresIn * 1000;
@@ -313,13 +345,13 @@ static SyncStatus signInByCode(const char* clientId, char** accessToken) {
 	SyncStatus result = SYNC_FAILED;
 
 	while (aptMainLoop()) {
-		hidScanInput();
-		if (hidKeysDown() & KEY_B) {
+		if (frame()) {
 			result = SYNC_CANCELLED;
+			report("Cancelled.");
 			break;
 		}
 		if (osGetTime() >= deadline) {
-			printf("\nThe code expired.\n");
+			report("The code expired. Send again for a new one.");
 			break;
 		}
 
@@ -338,18 +370,16 @@ static SyncStatus signInByCode(const char* clientId, char** accessToken) {
 				interval += 5;
 				done = false;
 			} else {
-				printf("\n");
-				printError(status, answer);
+				reportError(status, answer);
 			}
 			json_decref(answer);
 
 			if (done) break;
 			next = osGetTime() + (u64)interval * 1000;
 		}
-
-		wait();
 	}
 
+	signInPending = false;
 	free(deviceCode);
 	return result;
 }
@@ -360,7 +390,8 @@ static SyncStatus signIn(const char* clientId, char** accessToken) {
 	char* refreshToken = loadRefreshToken(clientId);
 
 	if (refreshToken) {
-		printf("Signing in...\n");
+		report("Signing in...");
+		frame();
 		json_t* answer;
 		json_t* body = json_pack("{s:s, s:s}", "clientId", clientId, "refreshToken", refreshToken);
 		long status = request("games/device/refresh", body, NULL, NULL, &answer);
@@ -369,7 +400,7 @@ static SyncStatus signIn(const char* clientId, char** accessToken) {
 
 		if (status == 200) *accessToken = keepTokens(clientId, answer);
 		bool signedOut = isError(answer, "DeviceSignIn.SignedOut");
-		if (!*accessToken && !signedOut) printError(status, answer);
+		if (!*accessToken && !signedOut) reportError(status, answer);
 		json_decref(answer);
 
 		if (*accessToken) return SYNC_OK;
@@ -384,12 +415,15 @@ static SyncStatus signIn(const char* clientId, char** accessToken) {
 
 // ---- Upload --------------------------------------------------------------------------------
 
-SyncStatus syncSave(const char* clientId, const u8* save, u32 size) {
+SyncStatus syncSave(const char* clientId, const u8* save, u32 size, SyncFrame onFrame, bool* isNew) {
+	drawFrame = onFrame;
+	*isNew = false;
 	char* accessToken;
 	SyncStatus status = signIn(clientId, &accessToken);
 	if (status != SYNC_OK) return status;
 
-	printf("Sending the save...\n");
+	report("Sending the save...");
+	frame();
 
 	json_t* answer;
 	SaveUpload upload = { save, size };
@@ -397,13 +431,13 @@ SyncStatus syncSave(const char* clientId, const u8* save, u32 size) {
 
 	if (code == 200) {
 		// PokeHub keeps one copy of each save: sending the same one again adds nothing.
-		printf(json_is_true(json_object_get(answer, "isNew"))
-				? "\nSent: %lu bytes, a new backup.\n"
-				: "\nSent: %lu bytes. PokeHub already\nhad this save.\n",
+		*isNew = json_is_true(json_object_get(answer, "isNew"));
+		report(*isNew
+				? "Sent: a new backup (%lu bytes). Open the game in PokeHub to sync it."
+				: "Sent. PokeHub already had this save (%lu bytes).",
 			size);
-		printf("Open the game in PokeHub to\nsync it.\n");
 	} else {
-		printError(code, answer);
+		reportError(code, answer);
 	}
 
 	json_decref(answer);

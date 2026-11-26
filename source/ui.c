@@ -1,0 +1,215 @@
+#include "ui.h"
+
+#include <citro2d.h>
+#include <stdio.h>
+#include <string.h>
+
+// PokeHub's colours, on a dark background like the console's own menus.
+#define COLOR_BACKGROUND C2D_Color32(0x18, 0x18, 0x1B, 0xFF)
+#define COLOR_CARD C2D_Color32(0x27, 0x27, 0x2A, 0xFF)
+#define COLOR_CARD_SELECTED C2D_Color32(0x3F, 0x3F, 0x46, 0xFF)
+#define COLOR_RED C2D_Color32(0xDC, 0x26, 0x26, 0xFF)
+#define COLOR_RED_DARK C2D_Color32(0x99, 0x1B, 0x1B, 0xFF)
+#define COLOR_WHITE C2D_Color32(0xFA, 0xFA, 0xFA, 0xFF)
+#define COLOR_MUTED C2D_Color32(0xA1, 0xA1, 0xAA, 0xFF)
+#define COLOR_DISABLED C2D_Color32(0x52, 0x52, 0x5B, 0xFF)
+#define COLOR_GREEN C2D_Color32(0x4A, 0xDE, 0x80, 0xFF)
+#define COLOR_AMBER C2D_Color32(0xFB, 0xBF, 0x24, 0xFF)
+#define COLOR_ICON_BACK C2D_Color32(0x3F, 0x3F, 0x46, 0xFF)
+
+#define HEADER_HEIGHT 32
+#define CARD_WIDTH 188
+#define CARD_HEIGHT 60
+#define CARD_GAP 6
+#define CARD_MARGIN 8
+#define CARD_ROWS_SHOWN 3
+
+#define BUTTON_Y 170
+#define BUTTON_HEIGHT 56
+#define SEND_X 12
+#define SEND_WIDTH 190
+#define SIGN_OUT_X 210
+#define SIGN_OUT_WIDTH 98
+
+static C3D_RenderTarget* top;
+static C3D_RenderTarget* bottom;
+static C2D_TextBuf textBuffer;
+
+bool uiInit(void) {
+	if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) return false;
+	if (!C2D_Init(C2D_DEFAULT_MAX_OBJECTS)) return false;
+	C2D_Prepare();
+
+	top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+	bottom = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+	textBuffer = C2D_TextBufNew(4096);
+	return top && bottom && textBuffer;
+}
+
+void uiExit(void) {
+	C2D_TextBufDelete(textBuffer);
+	C2D_Fini();
+	C3D_Fini();
+}
+
+// ---- Drawing helpers -----------------------------------------------------------------------
+
+// Text in the console's own font, which has accents. `flags` adds alignment
+// (C2D_AlignRight, C2D_AlignCenter); a `wrap` above 0 wraps it at that width.
+static void drawText(const char* string, float x, float y, float size, u32 color, u32 flags, float wrap) {
+	C2D_Text text;
+	C2D_TextParse(&text, textBuffer, string);
+	C2D_TextOptimize(&text);
+
+	if (wrap > 0) {
+		C2D_DrawText(&text, C2D_WithColor | C2D_WordWrap | flags, x, y, 0.5f, size, size, color, wrap);
+	} else {
+		C2D_DrawText(&text, C2D_WithColor | flags, x, y, 0.5f, size, size, color);
+	}
+}
+
+static void drawRect(float x, float y, float width, float height, u32 color) {
+	C2D_DrawRectSolid(x, y, 0.5f, width, height, color);
+}
+
+// The "Pokémon" every name starts with is drawn small above the rest.
+static const char* shortName(const char* name) {
+	static const char PREFIX[] = "Pokémon ";
+	return strncmp(name, PREFIX, sizeof(PREFIX) - 1) == 0 ? name + sizeof(PREFIX) - 1 : name;
+}
+
+static void cardStatus(const UiState* state, int i, const char** text, u32* color) {
+	if (!state->games[i].game->supported) {
+		*text = "PokeHub doesn't read it yet";
+		*color = COLOR_AMBER;
+	} else if (state->signedIn[i]) {
+		*text = "Signed in";
+		*color = COLOR_GREEN;
+	} else {
+		*text = "Not signed in";
+		*color = COLOR_MUTED;
+	}
+}
+
+// ---- Top screen ----------------------------------------------------------------------------
+
+static void drawCard(const UiState* state, int i, float x, float y) {
+	const FoundGame* found = &state->games[i];
+	bool selected = i == state->selected;
+
+	if (selected) drawRect(x - 2, y - 2, CARD_WIDTH + 4, CARD_HEIGHT + 4, COLOR_RED);
+	drawRect(x, y, CARD_WIDTH, CARD_HEIGHT, selected ? COLOR_CARD_SELECTED : COLOR_CARD);
+
+	if (found->hasIcon) {
+		C2D_DrawImageAt(found->icon, x + 6, y + 6, 0.5f, NULL, 1.0f, 1.0f);
+	} else {
+		drawRect(x + 6, y + 6, 48, 48, COLOR_ICON_BACK);
+	}
+
+	drawText("Pokémon", x + 62, y + 5, 0.38f, COLOR_MUTED, 0, 0);
+	drawText(found->media == MEDIATYPE_GAME_CARD ? "CARTRIDGE" : "SD", x + CARD_WIDTH - 6, y + 5, 0.34f, COLOR_MUTED, C2D_AlignRight, 0);
+	drawText(shortName(found->game->name), x + 62, y + 17, 0.55f, COLOR_WHITE, 0, 0);
+
+	const char* status;
+	u32 color;
+	cardStatus(state, i, &status, &color);
+	drawText(status, x + 62, y + 41, 0.38f, color, 0, 0);
+}
+
+static void drawTop(const UiState* state) {
+	C2D_TargetClear(top, COLOR_BACKGROUND);
+	C2D_SceneBegin(top);
+
+	drawRect(0, 0, TOP_WIDTH, HEADER_HEIGHT, COLOR_RED);
+	drawText("PokeHub Sync", 12, 6, 0.62f, COLOR_WHITE, 0, 0);
+	drawText("START: exit", TOP_WIDTH - 12, 10, 0.42f, COLOR_WHITE, C2D_AlignRight, 0);
+
+	if (state->count == 0) {
+		drawText("No Pokémon 3DS game found, on the cartridge or installed.", TOP_WIDTH / 2, 110, 0.5f, COLOR_MUTED, C2D_AlignCenter, 0);
+		return;
+	}
+
+	// Scrolls so the chosen card's row is always among the rows shown.
+	int selectedRow = state->selected / CARD_COLUMNS;
+	int firstRow = selectedRow < CARD_ROWS_SHOWN ? 0 : selectedRow - CARD_ROWS_SHOWN + 1;
+
+	for (int i = firstRow * CARD_COLUMNS; i < state->count; i++) {
+		int row = i / CARD_COLUMNS - firstRow;
+		if (row >= CARD_ROWS_SHOWN) break;
+
+		float x = CARD_MARGIN + (i % CARD_COLUMNS) * (CARD_WIDTH + CARD_GAP + 2);
+		float y = HEADER_HEIGHT + CARD_MARGIN + row * (CARD_HEIGHT + CARD_GAP);
+		drawCard(state, i, x, y);
+	}
+}
+
+// ---- Bottom screen -------------------------------------------------------------------------
+
+static void drawButton(const char* label, const char* key, float x, float width, u32 color, bool enabled) {
+	drawRect(x, BUTTON_Y, width, BUTTON_HEIGHT, enabled ? color : COLOR_DISABLED);
+	u32 textColor = enabled ? COLOR_WHITE : COLOR_MUTED;
+	drawText(label, x + width / 2, BUTTON_Y + 10, 0.6f, textColor, C2D_AlignCenter, 0);
+	drawText(key, x + width / 2, BUTTON_Y + 34, 0.4f, textColor, C2D_AlignCenter, 0);
+}
+
+static void drawSignIn(const SyncSignInCode* code) {
+	drawText("Sign in to PokeHub", 12, 10, 0.6f, COLOR_WHITE, 0, 0);
+	drawText("On the computer running PokeHub, open:", 12, 38, 0.42f, COLOR_MUTED, 0, 0);
+	drawText(code->verificationUri, 12, 56, 0.42f, COLOR_WHITE, 0, BOTTOM_WIDTH - 24);
+	drawText("and enter the code:", 12, 96, 0.42f, COLOR_MUTED, 0, 0);
+	drawText(code->userCode, BOTTOM_WIDTH / 2, 116, 1.0f, COLOR_WHITE, C2D_AlignCenter, 0);
+	drawText("B: cancel", BOTTOM_WIDTH / 2, 214, 0.45f, COLOR_MUTED, C2D_AlignCenter, 0);
+}
+
+static void drawBottom(const UiState* state) {
+	C2D_TargetClear(bottom, COLOR_BACKGROUND);
+	C2D_SceneBegin(bottom);
+
+	if (state->panel == PANEL_BUSY && state->signIn) {
+		drawSignIn(state->signIn);
+		return;
+	}
+
+	if (state->count == 0) {
+		drawText("Put a Pokémon cartridge in, or install a game, then open the app again.", 12, 20, 0.5f, COLOR_MUTED, 0, BOTTOM_WIDTH - 24);
+		return;
+	}
+
+	const FoundGame* found = &state->games[state->selected];
+	drawText(found->game->name, 12, 10, 0.6f, COLOR_WHITE, 0, 0);
+
+	const char* message = state->message;
+	u32 color = COLOR_MUTED;
+	if (state->panel == PANEL_DONE) color = COLOR_GREEN;
+	if (state->panel == PANEL_FAILED) color = COLOR_RED;
+	if (state->panel == PANEL_IDLE) {
+		message = !found->game->supported ? "PokeHub doesn't read this game's saves yet."
+			: !state->networkReady ? "The network isn't on: turn on Wi-Fi and open the app again."
+			: "Sends this game's save to PokeHub as a new backup. The game's page in PokeHub then syncs it.";
+	}
+	drawText(message ? message : "", 12, 42, 0.48f, color, 0, BOTTOM_WIDTH - 24);
+
+	bool idle = state->panel != PANEL_BUSY;
+	bool canSend = idle && found->game->supported && state->networkReady;
+	bool canSignOut = idle && state->signedIn[state->selected];
+	drawButton(state->panel == PANEL_BUSY ? "Sending..." : "Send", "A", SEND_X, SEND_WIDTH, COLOR_RED, canSend);
+	drawButton("Sign out", "X", SIGN_OUT_X, SIGN_OUT_WIDTH, COLOR_RED_DARK, canSignOut);
+
+	drawText(state->server, BOTTOM_WIDTH / 2, 228, 0.34f, COLOR_DISABLED, C2D_AlignCenter, 0);
+}
+
+void uiDraw(const UiState* state) {
+	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+	C2D_TextBufClear(textBuffer);
+	drawTop(state);
+	drawBottom(state);
+	C3D_FrameEnd(0);
+}
+
+UiButton uiButtonAt(const UiState* state, touchPosition touch) {
+	(void)state;
+	if (touch.py < BUTTON_Y || touch.py >= BUTTON_Y + BUTTON_HEIGHT) return BUTTON_NONE;
+	if (touch.px >= SEND_X && touch.px < SEND_X + SEND_WIDTH) return BUTTON_SEND;
+	if (touch.px >= SIGN_OUT_X && touch.px < SIGN_OUT_X + SIGN_OUT_WIDTH) return BUTTON_SIGN_OUT;
+	return BUTTON_NONE;
+}
