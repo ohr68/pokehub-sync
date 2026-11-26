@@ -571,6 +571,7 @@ SyncStatus syncReadBoxes(const char* clientId, const u8* save, u32 size, bool al
 		pokemon->slot = (u8)json_integer_value(json_object_get(entry, "slot"));
 		pokemon->level = (u8)json_integer_value(json_object_get(entry, "level"));
 		pokemon->isShiny = json_is_true(json_object_get(entry, "isShiny"));
+		pokemon->speciesId = (u16)json_integer_value(json_object_get(entry, "speciesId"));
 		snprintf(pokemon->name, sizeof(pokemon->name), "%s", text(entry, "name") ? text(entry, "name") : "?");
 		snprintf(pokemon->catchKey, sizeof(pokemon->catchKey), "%s", text(entry, "catchKey") ? text(entry, "catchKey") : "");
 	}
@@ -667,6 +668,42 @@ SyncStatus syncUndoEdit(const char* clientId, const char* editId) {
 	return code == 204 ? SYNC_OK : SYNC_FAILED;
 }
 
+static long getJson(const char* path, const char* accessToken, json_t** answer);
+
+SyncStatus syncGetWaiting(const char* clientId, SyncWaiting* waiting) {
+	*waiting = (SyncWaiting){ 0 };
+	if (!syncIsSignedIn(clientId)) return SYNC_NEEDS_SIGN_IN;
+
+	// Its own message, so the screens' progress line isn't touched.
+	char saved[sizeof(message)];
+	syncCopyMessage(saved, sizeof(saved));
+
+	char* accessToken;
+	SyncStatus status = signIn(clientId, false, &accessToken);
+	json_t* answer = NULL;
+	long code = -1;
+	if (status == SYNC_OK) code = getJson("game/save/waiting", accessToken, &answer);
+	free(accessToken);
+
+	if (code == 200) {
+		waiting->editable = json_is_true(json_object_get(answer, "editable"));
+		json_t* pokemon = json_object_get(answer, "pokemon");
+		json_t* items = json_object_get(answer, "items");
+		waiting->pokemon = (int)json_array_size(pokemon);
+		waiting->items = (int)json_array_size(items);
+
+		char names[96], things[96];
+		describeNames(pokemon, names, sizeof(names));
+		describeItems(items, things, sizeof(things));
+		snprintf(waiting->text, sizeof(waiting->text), "%s%s%s", names, names[0] && things[0] ? " · " : "", things);
+		waiting->loaded = true;
+	}
+
+	json_decref(answer);
+	syncSetMessage(saved);
+	return code == 200 ? SYNC_OK : SYNC_FAILED;
+}
+
 // ---- Shop ----------------------------------------------------------------------------------
 
 #define SPRITE_DIR APP_DIR "/sprites"
@@ -721,12 +758,26 @@ static void itemSlug(const char* name, char* out, size_t size) {
 	out[o] = '\0';
 }
 
+bool syncFetchPokemonSprite(int speciesId, bool isShiny, char* file, size_t size) {
+	snprintf(file, size, SPRITE_DIR "/pokemon-%d%s.png", speciesId, isShiny ? "-shiny" : "");
+
+	struct stat info;
+	if (stat(file, &info) == 0 && info.st_size > 0) return true;
+
+	char path[96];
+	snprintf(path, sizeof(path), "pokedex/species/%d/sprite%s", speciesId, isShiny ? "?shiny=true" : "");
+	mkdir(SPRITE_DIR, 0777);
+	if (download(path, file)) return true;
+	file[0] = '\0';
+	return false;
+}
+
 // The picture for an offer, fetched once into the SD card's cache.
 static void fetchSprite(ShopOffer* offer) {
 	char path[128], name[64];
 	if (offer->kind == OFFER_POKEMON) {
-		snprintf(name, sizeof(name), "pokemon-%d%s.png", offer->speciesId, offer->isShiny ? "-shiny" : "");
-		snprintf(path, sizeof(path), "pokedex/species/%d/sprite%s", offer->speciesId, offer->isShiny ? "?shiny=true" : "");
+		syncFetchPokemonSprite(offer->speciesId, offer->isShiny, offer->spritePath, sizeof(offer->spritePath));
+		return;
 	} else {
 		char slug[48];
 		itemSlug(offer->name, slug, sizeof(slug));

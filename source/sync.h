@@ -61,6 +61,21 @@ typedef struct {
 // The save PokeHub edited couldn't be written: everything it moved goes back right away.
 SyncStatus syncUndoEdit(const char* clientId, const char* editId);
 
+// What PokeHub has waiting for a game, for its panel before sending.
+typedef struct {
+	bool loaded;
+	// Whether a send puts them in (the console writes this game's save).
+	bool editable;
+	int pokemon;
+	int items;
+	// "PIKACHU, CATERPIE · Rare Candy x1".
+	char text[200];
+} SyncWaiting;
+
+// Asks PokeHub what's waiting for the game, if this console is signed in to it (it never asks
+// for a code). Quiet: it doesn't report progress.
+SyncStatus syncGetWaiting(const char* clientId, SyncWaiting* waiting);
+
 // ---- Shop ----------------------------------------------------------------------------------
 
 typedef enum { OFFER_POKEMON, OFFER_ITEM } OfferKind;
@@ -112,10 +127,15 @@ typedef struct {
 	u8 slot;
 	u8 level;
 	bool isShiny;
+	u16 speciesId;
 	char name[16];
 	// How PokeHub knows it, such as "gen3-1622bb11-71678e58".
 	char catchKey[32];
 } BoxPokemon;
+
+// A Pokémon's picture, fetched from PokeHub into sdmc:/3ds/pokehub-sync/sprites/ unless it's
+// there already. Its path goes in `path`; false when there's none.
+bool syncFetchPokemonSprite(int speciesId, bool isShiny, char* path, size_t size);
 
 #define MAX_BOX_POKEMON 420
 

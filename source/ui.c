@@ -284,6 +284,15 @@ static void drawCard(const UiState* state, int i, float x, float y) {
 	u32 color;
 	cardStatus(state, i, &status, &color);
 	drawText(status, x + 62, y + 41, 0.38f, color, 0, 0);
+
+	// What PokeHub has waiting for it, once asked.
+	const SyncWaiting* waiting = &state->waiting[i];
+	int count = waiting->pokemon + waiting->items;
+	if (waiting->loaded && count > 0) {
+		char badge[24];
+		snprintf(badge, sizeof(badge), "%d waiting", count);
+		drawText(badge, x + CARD_WIDTH - 6, y + 5, 0.36f, COLOR_AMBER, C2D_AlignRight, 0);
+	}
 }
 
 static void drawGamesTop(const UiState* state) {
@@ -321,21 +330,39 @@ static void drawGamesBottom(const UiState* state) {
 		return;
 	}
 
-	const char* message = state->message;
-	if (!message) {
-		message = !found->game->supported ? "PokeHub doesn't read this game's saves yet."
-			: !state->networkReady ? "The network isn't on: turn on Wi-Fi and open the app again."
-			: found->game->sdSavePath ? "Send backs this game's save up on PokeHub and puts in what's waiting for it. Boxes moves Pokémon out; Shop buys."
-			: found->game->gba ? "Send backs this game's save up on PokeHub. The GBA games' pages don't pick it up yet."
-			: "Send backs this game's save up on PokeHub; the game's page in PokeHub then syncs it.";
-	}
-	drawText(message, 12, CONTENT_TOP + 28, 0.46f, messageColor(state), 0, BOTTOM_WIDTH - 24);
+	// Its state: last send or sign-in.
+	const char* status;
+	u32 statusColor;
+	cardStatus(state, state->selected, &status, &statusColor);
+	drawText(status, BOTTOM_WIDTH - 12, CONTENT_TOP + 6, 0.42f, statusColor, C2D_AlignRight, 0);
 
+	const SyncWaiting* waiting = &state->waiting[state->selected];
+	int count = waiting->pokemon + waiting->items;
+	bool receives = waiting->loaded && waiting->editable && count > 0;
+
+	if (state->message) {
+		drawText(state->message, 12, CONTENT_TOP + 28, 0.46f, messageColor(state), 0, BOTTOM_WIDTH - 24);
+	} else if (waiting->loaded && count > 0) {
+		drawText(waiting->editable ? "Waiting in PokeHub, comes in on Send:" : "Waiting in PokeHub, from the game's page there:",
+			12, CONTENT_TOP + 28, 0.42f, COLOR_MUTED, 0, 0);
+		drawText(waiting->text, 12, CONTENT_TOP + 46, 0.48f, COLOR_WHITE, 0, BOTTOM_WIDTH - 24);
+	} else {
+		const char* message = !found->game->supported ? "PokeHub doesn't read this game's saves yet."
+			: !state->networkReady ? "The network isn't on: turn on Wi-Fi and open the app again."
+			: !state->signedIn[state->selected] ? "Send signs this game in with a code, then backs its save up on PokeHub."
+			: waiting->loaded ? "Nothing waiting in PokeHub for this game. Send backs its save up."
+			: found->game->sdSavePath ? "Send backs this game's save up and puts in what's waiting for it."
+			: "Send backs this game's save up on PokeHub; the game's page there then syncs it.";
+		drawText(message, 12, CONTENT_TOP + 28, 0.46f, COLOR_MUTED, 0, BOTTOM_WIDTH - 24);
+	}
+
+	char send[32];
+	snprintf(send, sizeof(send), receives ? "Send & get %d" : "Send", count);
 	bool canSend = found->game->supported && state->networkReady;
 	bool anySignedIn = false;
 	for (int i = 0; i < state->count; i++) anySignedIn |= state->signedIn[i] && state->games[i].game->supported;
 
-	drawButton("Send", GLYPH_A, SEND_X, BUTTON_Y, SEND_WIDTH, BUTTON_HEIGHT, COLOR_RED, canSend);
+	drawButton(send, GLYPH_A, SEND_X, BUTTON_Y, SEND_WIDTH, BUTTON_HEIGHT, COLOR_RED, canSend);
 	drawButton("Send all", GLYPH_Y, SEND_ALL_X, BUTTON_Y, SEND_ALL_WIDTH, BUTTON_HEIGHT, COLOR_SECONDARY, state->networkReady && anySignedIn);
 	drawButton("Sign out", GLYPH_X, SIGN_OUT_X, BUTTON_Y, SIGN_OUT_WIDTH, BUTTON_HEIGHT, COLOR_SECONDARY, state->signedIn[state->selected]);
 
@@ -375,6 +402,8 @@ static void drawBoxesTop(const UiState* state) {
 
 	if (i >= 0) {
 		const BoxPokemon* pokemon = &state->boxPokemon[i];
+		const Sprite* sprite = &state->boxSprites[state->cursor];
+		if (sprite->loaded) C2D_DrawImageAt(sprite->image, TOP_WIDTH - 140, HEADER_HEIGHT + 20, 0.5f, NULL, 1.25f, 1.25f);
 		drawText(pokemon->name, 12, HEADER_HEIGHT + 54, 1.0f, COLOR_WHITE, 0, 0);
 		snprintf(line, sizeof(line), "Level %d%s%s", pokemon->level, pokemon->isShiny ? "   Shiny" : "", state->picked[i] ? "   Picked" : "");
 		drawText(line, 12, HEADER_HEIGHT + 90, 0.5f, pokemon->isShiny ? COLOR_AMBER : COLOR_MUTED, 0, 0);
@@ -424,9 +453,15 @@ static void drawBoxesBottom(const UiState* state) {
 		if (i < 0) continue;
 
 		const BoxPokemon* pokemon = &state->boxPokemon[i];
+		const Sprite* sprite = &state->boxSprites[slot];
+		if (sprite->loaded) {
+			// 96×96, shown at 29 in the cell's left part.
+			C2D_DrawImageAt(sprite->image, x + 4, y + 1, 0.5f, NULL, 0.3f, 0.3f);
+		} else {
+			drawText(pokemon->name, x + 5, y + 4, 0.3f, COLOR_WHITE, 0, 0);
+		}
 		char level[8];
 		snprintf(level, sizeof(level), "%d", pokemon->level);
-		drawText(pokemon->name, x + 5, y + 4, 0.3f, COLOR_WHITE, 0, 0);
 		drawText(level, x + BOX_CELL_WIDTH - 5, y + 16, 0.3f, pokemon->isShiny ? COLOR_AMBER : COLOR_MUTED, C2D_AlignRight, 0);
 	}
 

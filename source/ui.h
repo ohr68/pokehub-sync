@@ -42,6 +42,8 @@ typedef struct {
 	GameStatus status[MAX_GAMES];
 	bool networkReady;
 	const char* server;
+	// Per game: what PokeHub has waiting for it, once asked.
+	const SyncWaiting* waiting;
 
 	Tab tab;
 	Panel panel;
@@ -54,6 +56,8 @@ typedef struct {
 	// the slot under the cursor (0 to 29).
 	bool boxesLoaded;
 	const BoxPokemon* boxPokemon;
+	// The shown box's pictures, by slot (only the loaded ones are drawn).
+	const Sprite* boxSprites;
 	const bool* picked;
 	int boxCount;
 	int pickedCount;

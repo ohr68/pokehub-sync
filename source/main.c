@@ -22,7 +22,7 @@ static char result[512];
 // The send under way, on a worker thread so the screens keep drawing. The worker only reads the
 // game list and writes `job`; the drawing thread reads `job.current` while it runs, and the rest
 // once it's joined.
-typedef enum { JOB_NONE, JOB_SEND, JOB_SEND_ALL, JOB_BOXES, JOB_WITHDRAW, JOB_SHOP, JOB_BUY } JobKind;
+typedef enum { JOB_NONE, JOB_SEND, JOB_SEND_ALL, JOB_BOXES, JOB_WITHDRAW, JOB_SHOP, JOB_BUY, JOB_WAITING } JobKind;
 
 static struct {
 	JobKind kind;
@@ -31,7 +31,17 @@ static struct {
 	// The game being sent.
 	volatile int current;
 	Panel outcome;
+	// Runs without a spinner and gives way to anything the player starts (JOB_WAITING).
+	bool quiet;
 } job;
+
+// Per game: what PokeHub has waiting for it, asked when the game is chosen, and whether it was
+// asked since the last change. `fetched` is the worker's answer, copied in once it's done.
+static SyncWaiting waiting[MAX_GAMES];
+static bool waitingAsked[MAX_GAMES];
+static SyncWaiting fetched;
+// The frame the selection last changed, so a game is asked about once the D-pad rests.
+static u32 selectedAt;
 
 // The box screen: the save's PC box Pokémon as PokeHub read them, the ones picked, and their
 // catch keys sent to move them to the hub.
@@ -45,6 +55,17 @@ static char withdrawKeys[MAX_BOX_POKEMON * 24];
 static ShopData shop;
 static Sprite sprites[MAX_OFFERS];
 static long boughtBalance;
+
+// Whether the last edit changed the game's save (something came in or went out).
+static bool lastEditWrote;
+// Whether the last Boxes job got the boxes from PokeHub.
+static bool boxesRead;
+
+// The shown box's pictures, by slot, decoded on the drawing thread; `slotSpriteOf` is the box
+// Pokémon each one is for (-1 for none yet), and `spritesBox` the box they belong to.
+static Sprite slotSprites[BOX_SLOTS];
+static int slotSpriteOf[BOX_SLOTS];
+static int spritesBox = -1;
 
 // What the screens show while it runs, copied from the worker each frame.
 static char liveMessage[256];
@@ -104,6 +125,7 @@ static SyncStatus editGame(const FoundGame* found, const u8* save, u32 size, boo
 
 	switch (written) {
 		case WRITE_OK: {
+			lastEditWrote = true;
 			size_t used = snprintf(result, sizeof(result), "Done.");
 			if (edit.withdrawn) used += snprintf(result + used, sizeof(result) - used, " To the hub: %s.", edit.withdrawnText);
 			if (edit.delivered) used += snprintf(result + used, sizeof(result) - used, " Into the PC: %s.", edit.deliveredText);
@@ -200,12 +222,21 @@ static Panel sendAll(void) {
 	return failed > 0 ? PANEL_FAILED : PANEL_DONE;
 }
 
-// Asks PokeHub what's in the game's PC boxes, for the Boxes tab.
+// For the Boxes tab: brings in what's waiting for the game first (the same write as Send), so
+// the boxes show it, then asks PokeHub what's in them and fetches their pictures.
 static Panel readBoxes(int index) {
 	const FoundGame* found = &state.games[index];
-	syncSetMessage("Reading the save...");
 	boxCount = 0;
+	boxesRead = false;
+	lastEditWrote = false;
 
+	SyncStatus sent = sendGame(index, true, NULL);
+	if (sent == SYNC_CANCELLED) return PANEL_IDLE;
+	if (sent != SYNC_OK) return PANEL_FAILED;
+	char arrived[sizeof(result)] = "";
+	if (lastEditWrote) snprintf(arrived, sizeof(arrived), "%s", result);
+
+	syncSetMessage("Reading the boxes...");
 	u8* save = NULL;
 	Result error = 0;
 	u32 size = readSave(found, &save, &error);
@@ -221,8 +252,17 @@ static Panel readBoxes(int index) {
 		syncCopyMessage(result, sizeof(result));
 		return status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED;
 	}
-	result[0] = '\0';
-	return PANEL_IDLE;
+	boxesRead = true;
+
+	for (int i = 0; i < boxCount && !syncCancelled(); i++) {
+		char path[96];
+		syncSetMessage("Fetching pictures...");
+		syncFetchPokemonSprite(boxPokemon[i].speciesId, boxPokemon[i].isShiny, path, sizeof(path));
+	}
+
+	// What came in stays on screen over the boxes.
+	snprintf(result, sizeof(result), "%s", arrived);
+	return arrived[0] ? PANEL_DONE : PANEL_IDLE;
 }
 
 static Panel openShop(int index) {
@@ -246,6 +286,9 @@ static void runJob(void* argument) {
 	SyncStatus status;
 
 	switch (job.kind) {
+		case JOB_WAITING:
+			syncGetWaiting(state.games[job.current].game->clientId, &fetched);
+			break;
 		case JOB_SHOP:
 			job.outcome = openShop(job.current);
 			break;
@@ -270,11 +313,16 @@ static void runJob(void* argument) {
 
 // ---- On the drawing thread -----------------------------------------------------------------
 
+static void stopJob(void);
+
 static void startJob(JobKind kind) {
+	// A quiet lookup gives way.
+	if (job.kind != JOB_NONE && job.quiet && kind != JOB_WAITING) stopJob();
 	if (job.kind != JOB_NONE || !state.networkReady) return;
 
 	syncResetCancel();
-	syncSetMessage("Starting...");
+	job.quiet = kind == JOB_WAITING;
+	if (!job.quiet) syncSetMessage("Starting...");
 	job.kind = kind;
 	job.current = state.selected;
 	job.running = true;
@@ -295,8 +343,39 @@ static void freeShop(void) {
 	state.shop = NULL;
 }
 
+static void freeBoxSprites(void) {
+	for (int slot = 0; slot < BOX_SLOTS; slot++) {
+		spriteFree(&slotSprites[slot]);
+		slotSpriteOf[slot] = -1;
+	}
+	spritesBox = -1;
+}
+
+// Decodes one picture of the shown box per frame; changing box lets the old ones go.
+static void loadBoxSprites(void) {
+	if (state.tab != TAB_BOXES || !state.boxesLoaded) return;
+	if (spritesBox != state.box) {
+		freeBoxSprites();
+		spritesBox = state.box;
+	}
+
+	for (int slot = 0; slot < BOX_SLOTS; slot++) {
+		int i = uiBoxPokemonAt(&state, slot);
+		if (i < 0 || slotSpriteOf[slot] == i) continue;
+
+		char path[96];
+		spriteFree(&slotSprites[slot]);
+		snprintf(path, sizeof(path), "sdmc:/3ds/pokehub-sync/sprites/pokemon-%d%s.png", boxPokemon[i].speciesId, boxPokemon[i].isShiny ? "-shiny" : "");
+		spriteLoad(&slotSprites[slot], path);
+		slotSpriteOf[slot] = i;
+		return;
+	}
+}
+
 // The PC boxes as read, opening on the first box with a Pokémon, nothing picked.
 static void showBoxes(void) {
+	freeBoxSprites();
+	state.boxSprites = slotSprites;
 	memset(picked, 0, sizeof(picked));
 	state.boxPokemon = boxPokemon;
 	state.picked = picked;
@@ -317,6 +396,7 @@ static void dropPicked(void) {
 		if (!picked[i]) boxPokemon[kept++] = boxPokemon[i];
 	}
 	boxCount = kept;
+	freeBoxSprites();
 	memset(picked, 0, sizeof(picked));
 	state.boxCount = boxCount;
 	state.pickedCount = 0;
@@ -325,6 +405,15 @@ static void dropPicked(void) {
 // While a job runs: follow it on the screens. Once it ends: show its result.
 static void followJob(void) {
 	if (job.kind == JOB_NONE) return;
+
+	if (job.quiet) {
+		if (job.running) return;
+		threadJoin(job.thread, U64_MAX);
+		threadFree(job.thread);
+		if (fetched.loaded) waiting[job.current] = fetched;
+		job.kind = JOB_NONE;
+		return;
+	}
 
 	if (job.running) {
 		state.panel = PANEL_BUSY;
@@ -339,6 +428,9 @@ static void followJob(void) {
 	JobKind finished = job.kind;
 	job.kind = JOB_NONE;
 	refresh();
+	// What's waiting may have changed: asked again when the game is chosen.
+	memset(waitingAsked, 0, sizeof(waitingAsked));
+	if (finished != JOB_SHOP && finished != JOB_BOXES) memset(waiting, 0, sizeof(waiting));
 	finish(job.outcome, "%s", result);
 	if (!result[0]) state.message = NULL;
 
@@ -358,7 +450,7 @@ static void followJob(void) {
 			}
 			break;
 		case JOB_BOXES:
-			if (job.outcome == PANEL_IDLE) showBoxes();
+			if (boxesRead) showBoxes();
 			break;
 		case JOB_WITHDRAW:
 			if (job.outcome == PANEL_DONE) dropPicked();
@@ -370,7 +462,7 @@ static void followJob(void) {
 
 // Opens a tab for the selected game: Boxes and Shop read what they show from PokeHub.
 static void openTab(Tab tab) {
-	if (job.kind != JOB_NONE) return;
+	if (job.kind != JOB_NONE && !job.quiet) return;
 	if (state.tab == TAB_SHOP && tab != TAB_SHOP) freeShop();
 
 	state.tab = tab;
@@ -380,6 +472,16 @@ static void openTab(Tab tab) {
 
 	if (tab == TAB_BOXES && state.games[state.selected].game->sdSavePath) startJob(JOB_BOXES);
 	if (tab == TAB_SHOP && state.games[state.selected].game->supported) startJob(JOB_SHOP);
+}
+
+// Asks what's waiting for the chosen game, once the D-pad has rested on it for a moment.
+static void askWaiting(void) {
+	int i = state.selected;
+	if (job.kind != JOB_NONE || state.tab != TAB_GAMES || state.tick - selectedAt < 20) return;
+	if (waitingAsked[i] || !state.signedIn[i] || !state.games[i].game->supported) return;
+
+	waitingAsked[i] = true;
+	startJob(JOB_WAITING);
 }
 
 // A result stays until the next key or touch.
@@ -411,6 +513,7 @@ static void useGames(u32 down, UiHit hit) {
 		state.selected = next;
 		state.panel = PANEL_IDLE;
 		state.message = NULL;
+		selectedAt = state.tick;
 	}
 
 	const FoundGame* found = &state.games[state.selected];
@@ -418,6 +521,7 @@ static void useGames(u32 down, UiHit hit) {
 	if ((down & KEY_Y) || hit.kind == HIT_SEND_ALL) startJob(JOB_SEND_ALL);
 	if (((down & KEY_X) || hit.kind == HIT_SIGN_OUT) && state.signedIn[state.selected]) {
 		syncSignOut(found->game->clientId);
+		waiting[state.selected] = (SyncWaiting){ 0 };
 		refresh();
 		finish(PANEL_DONE, "Signed out. The next send asks for a new code.");
 	}
@@ -511,6 +615,7 @@ int main(void) {
 	state.server = syncServer();
 	statusLoad();
 	refresh();
+	state.waiting = waiting;
 
 	if (!servicesReady) {
 		finish(PANEL_FAILED, "Could not open the console's title list. Run this from the Homebrew Launcher, with custom firmware.");
@@ -527,7 +632,9 @@ int main(void) {
 		if (down & KEY_START) break;
 
 		state.tick++;
-		if (job.kind != JOB_NONE) {
+		if (job.kind != JOB_NONE && job.quiet) followJob();
+
+		if (job.kind != JOB_NONE && !job.quiet) {
 			// While something runs, only B (cancel) and START (exit) do anything.
 			if (down & KEY_B) syncCancel();
 			followJob();
@@ -554,6 +661,8 @@ int main(void) {
 				useShop(down, hit);
 			}
 			loadNextSprite();
+			loadBoxSprites();
+			askWaiting();
 		}
 
 		uiDraw(&state);
@@ -561,6 +670,7 @@ int main(void) {
 
 	stopJob();
 	freeShop();
+	freeBoxSprites();
 	statusFree();
 	if (state.networkReady) syncExit();
 	freeGames(games, state.count);
