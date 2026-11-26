@@ -1,5 +1,7 @@
-// The app's two screens, drawn with citro2d: the games as cards on top, the chosen game's actions
-// and messages below.
+// The app's two screens, drawn with citro2d, in three tabs: Games (the games as cards on top,
+// the chosen one's actions below), Boxes (a game's PC boxes, to move Pokémon to the hub) and
+// Shop. What you pick from sits on the bottom screen, which takes touch; the top screen shows
+// what's chosen.
 #pragma once
 
 #include <3ds.h>
@@ -14,16 +16,20 @@
 #define SCREEN_HEIGHT 240
 
 typedef enum {
+	TAB_GAMES,
+	TAB_BOXES,
+	TAB_SHOP,
+	TAB_COUNT,
+} Tab;
+
+typedef enum {
 	PANEL_IDLE,
-	// A send is under way: the message is its progress, and a pending sign-in shows its code.
+	// Something is under way: the message is its progress, and a pending sign-in shows its code.
 	PANEL_BUSY,
 	PANEL_DONE,
 	PANEL_FAILED,
-	// Picking PC box Pokémon to move to the hub.
-	PANEL_BOXES,
-	// The shop, and the question before buying.
-	PANEL_SHOP,
-	PANEL_SHOP_CONFIRM,
+	// The question before buying.
+	PANEL_CONFIRM,
 } Panel;
 
 typedef struct {
@@ -37,14 +43,16 @@ typedef struct {
 	bool networkReady;
 	const char* server;
 
+	Tab tab;
 	Panel panel;
 	const char* message;
 	const SyncSignInCode* signIn;
 	// Counts frames, for the spinner.
 	u32 tick;
 
-	// The box screen: the save's PC box Pokémon, which are picked, the box shown (from 0) and
+	// Boxes: the save's PC box Pokémon (once read), which are picked, the box shown (from 0) and
 	// the slot under the cursor (0 to 29).
+	bool boxesLoaded;
 	const BoxPokemon* boxPokemon;
 	const bool* picked;
 	int boxCount;
@@ -52,32 +60,38 @@ typedef struct {
 	int box;
 	int cursor;
 
-	// The shop: its offers and their pictures, the one chosen, and whether the game it was opened
-	// from can take items.
+	// Shop: its offers and their pictures (once read), the one chosen, and whether the game it
+	// was opened from can take items.
 	const ShopData* shop;
 	const Sprite* sprites;
 	int offer;
 	bool takesItems;
 } UiState;
 
+// What a touch on the bottom screen landed on.
 typedef enum {
-	BUTTON_NONE,
-	BUTTON_SEND,
-	BUTTON_SEND_ALL,
-	BUTTON_SIGN_OUT,
-	BUTTON_TO_HUB,
-	// On the box screen.
-	BUTTON_MOVE,
-	BUTTON_BACK,
-	// In the shop.
-	BUTTON_BUY,
-} UiButton;
+	HIT_NONE,
+	HIT_TAB,
+	// Games: Send, Send all, Sign out.
+	HIT_SEND,
+	HIT_SEND_ALL,
+	HIT_SIGN_OUT,
+	// Boxes: a slot, the previous or next box, Move to hub.
+	HIT_BOX_SLOT,
+	HIT_BOX_PREVIOUS,
+	HIT_BOX_NEXT,
+	HIT_MOVE,
+	// Shop: an offer; Buy and Cancel in the question.
+	HIT_OFFER,
+	HIT_BUY,
+	HIT_CANCEL,
+} HitKind;
 
-// A row of the shop holds this many offers.
-#define SHOP_COLUMNS 4
-
-// Why the chosen offer can't be bought, or NULL when it can.
-const char* uiShopRefusal(const UiState* state);
+typedef struct {
+	HitKind kind;
+	// The tab, box slot or offer touched.
+	int index;
+} UiHit;
 
 bool uiInit(void);
 void uiExit(void);
@@ -85,8 +99,7 @@ void uiExit(void);
 // Draws both screens for one frame (and waits for the screens' refresh).
 void uiDraw(const UiState* state);
 
-// The button under a touch on the bottom screen.
-UiButton uiButtonAt(const UiState* state, touchPosition touch);
+UiHit uiHitAt(const UiState* state, touchPosition touch);
 
 // How many cards a row holds on the top screen.
 #define CARD_COLUMNS 2
@@ -98,3 +111,10 @@ UiButton uiButtonAt(const UiState* state, touchPosition touch);
 
 // The Pokémon in the shown box's slot (0 to 29), or -1 when it's empty.
 int uiBoxPokemonAt(const UiState* state, int slot);
+
+// A row of the shop holds this many offers.
+#define SHOP_COLUMNS 4
+#define SHOP_ROWS_SHOWN 2
+
+// Why the chosen offer can't be bought, or NULL when it can.
+const char* uiShopRefusal(const UiState* state);

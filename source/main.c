@@ -200,7 +200,7 @@ static Panel sendAll(void) {
 	return failed > 0 ? PANEL_FAILED : PANEL_DONE;
 }
 
-// Asks PokeHub what's in the game's PC boxes, for the box screen.
+// Asks PokeHub what's in the game's PC boxes, for the Boxes tab.
 static Panel readBoxes(int index) {
 	const FoundGame* found = &state.games[index];
 	syncSetMessage("Reading the save...");
@@ -217,21 +217,28 @@ static Panel readBoxes(int index) {
 
 	SyncStatus status = syncReadBoxes(found->game->clientId, save, size, true, boxPokemon, &boxCount);
 	free(save);
-	syncCopyMessage(result, sizeof(result));
-	if (status != SYNC_OK) return status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED;
-	return boxCount > 0 ? PANEL_BOXES : PANEL_DONE;
+	if (status != SYNC_OK) {
+		syncCopyMessage(result, sizeof(result));
+		return status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED;
+	}
+	result[0] = '\0';
+	return PANEL_IDLE;
 }
 
 static Panel openShop(int index) {
 	SyncStatus status = syncLoadShop(state.games[index].game->clientId, &shop);
+	if (status == SYNC_OK) {
+		result[0] = '\0';
+		return PANEL_IDLE;
+	}
 	syncCopyMessage(result, sizeof(result));
-	return status == SYNC_OK ? PANEL_SHOP : status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED;
+	return status == SYNC_CANCELLED ? PANEL_IDLE : PANEL_FAILED;
 }
 
 static Panel buyOffer(int index) {
 	SyncStatus status = syncBuy(state.games[index].game->clientId, &shop.offers[state.offer], shop.gameId, &boughtBalance);
 	syncCopyMessage(result, sizeof(result));
-	return status == SYNC_OK ? PANEL_SHOP : PANEL_FAILED;
+	return status == SYNC_OK ? PANEL_DONE : PANEL_FAILED;
 }
 
 static void runJob(void* argument) {
@@ -279,8 +286,40 @@ static void startJob(JobKind kind) {
 	if (!job.thread) {
 		job.kind = JOB_NONE;
 		job.running = false;
-		finish(PANEL_FAILED, "Could not start sending (no memory for the worker).");
+		finish(PANEL_FAILED, "Could not start (no memory for the worker).");
 	}
+}
+
+static void freeShop(void) {
+	for (int i = 0; i < MAX_OFFERS; i++) spriteFree(&sprites[i]);
+	state.shop = NULL;
+}
+
+// The PC boxes as read, opening on the first box with a Pokémon, nothing picked.
+static void showBoxes(void) {
+	memset(picked, 0, sizeof(picked));
+	state.boxPokemon = boxPokemon;
+	state.picked = picked;
+	state.boxCount = boxCount;
+	state.pickedCount = 0;
+	state.cursor = 0;
+	state.box = boxCount ? BOX_COUNT - 1 : 0;
+	for (int i = 0; i < boxCount; i++) {
+		if (boxPokemon[i].box - 1 < state.box) state.box = boxPokemon[i].box - 1;
+	}
+	state.boxesLoaded = true;
+}
+
+// The ones just moved to the hub leave the list.
+static void dropPicked(void) {
+	int kept = 0;
+	for (int i = 0; i < boxCount; i++) {
+		if (!picked[i]) boxPokemon[kept++] = boxPokemon[i];
+	}
+	boxCount = kept;
+	memset(picked, 0, sizeof(picked));
+	state.boxCount = boxCount;
+	state.pickedCount = 0;
 }
 
 // While a job runs: follow it on the screens. Once it ends: show its result.
@@ -289,7 +328,6 @@ static void followJob(void) {
 
 	if (job.running) {
 		state.panel = PANEL_BUSY;
-		state.selected = job.current;
 		syncCopyMessage(liveMessage, sizeof(liveMessage));
 		state.message = liveMessage;
 		state.signIn = syncCopySignIn(&liveSignIn) ? &liveSignIn : NULL;
@@ -302,49 +340,59 @@ static void followJob(void) {
 	job.kind = JOB_NONE;
 	refresh();
 	finish(job.outcome, "%s", result);
+	if (!result[0]) state.message = NULL;
 
-	if (finished == JOB_SHOP && job.outcome == PANEL_SHOP) {
-		state.shop = &shop;
-		state.sprites = sprites;
-		state.offer = 0;
-		state.takesItems = state.games[state.selected].game->sdSavePath != NULL;
-		state.message = NULL;
-	} else if (finished == JOB_BUY) {
-		if (job.outcome == PANEL_SHOP) {
-			shop.balance = boughtBalance;
-			if (shop.offers[state.offer].stock > 0) shop.offers[state.offer].stock--;
-		} else {
-			// A refused purchase is shown in the shop, which stays open.
-			state.panel = PANEL_SHOP;
-		}
-	} else if (finished == JOB_SHOP) {
-		state.shop = NULL;
-	}
-
-	if (job.outcome == PANEL_BOXES) {
-		// Opens on the first box with a Pokémon, nothing picked.
-		memset(picked, 0, sizeof(picked));
-		state.boxPokemon = boxPokemon;
-		state.picked = picked;
-		state.boxCount = boxCount;
-		state.pickedCount = 0;
-		state.box = boxPokemon[0].box - 1;
-		state.cursor = 0;
-		for (int i = 0; i < boxCount; i++) {
-			if (boxPokemon[i].box - 1 < state.box) state.box = boxPokemon[i].box - 1;
-		}
+	switch (finished) {
+		case JOB_SHOP:
+			if (job.outcome == PANEL_IDLE && result[0] == '\0') {
+				state.shop = &shop;
+				state.sprites = sprites;
+				state.offer = 0;
+				state.takesItems = state.games[state.selected].game->sdSavePath != NULL;
+			}
+			break;
+		case JOB_BUY:
+			if (job.outcome == PANEL_DONE) {
+				shop.balance = boughtBalance;
+				if (shop.offers[state.offer].stock > 0) shop.offers[state.offer].stock--;
+			}
+			break;
+		case JOB_BOXES:
+			if (job.outcome == PANEL_IDLE) showBoxes();
+			break;
+		case JOB_WITHDRAW:
+			if (job.outcome == PANEL_DONE) dropPicked();
+			break;
+		default:
+			break;
 	}
 }
 
-static void closeShop(void) {
-	for (int i = 0; i < MAX_OFFERS; i++) spriteFree(&sprites[i]);
-	state.shop = NULL;
+// Opens a tab for the selected game: Boxes and Shop read what they show from PokeHub.
+static void openTab(Tab tab) {
+	if (job.kind != JOB_NONE) return;
+	if (state.tab == TAB_SHOP && tab != TAB_SHOP) freeShop();
+
+	state.tab = tab;
 	state.panel = PANEL_IDLE;
 	state.message = NULL;
+	state.boxesLoaded = false;
+
+	if (tab == TAB_BOXES && state.games[state.selected].game->sdSavePath) startJob(JOB_BOXES);
+	if (tab == TAB_SHOP && state.games[state.selected].game->supported) startJob(JOB_SHOP);
+}
+
+// A result stays until the next key or touch.
+static void clearResult(void) {
+	if (state.panel == PANEL_DONE || state.panel == PANEL_FAILED) {
+		state.panel = PANEL_IDLE;
+		state.message = NULL;
+	}
 }
 
 // Decodes one offer's picture per frame, so the shop opens at once and fills in.
 static void loadNextSprite(void) {
+	if (!state.shop) return;
 	for (int i = 0; i < shop.count; i++) {
 		if (sprites[i].loaded || !shop.offers[i].spritePath[0]) continue;
 		if (!spriteLoad(&sprites[i], shop.offers[i].spritePath)) shop.offers[i].spritePath[0] = '\0';
@@ -352,13 +400,75 @@ static void loadNextSprite(void) {
 	}
 }
 
-// In the shop: the D-pad chooses, A buys (after a question), B goes back.
-static void useShop(u32 down, UiButton touched) {
-	if (state.panel == PANEL_SHOP_CONFIRM) {
-		if ((down & KEY_A) || touched == BUTTON_BUY) {
+// The D-pad moves through the cards: left and right within a row, up and down between rows.
+static void useGames(u32 down, UiHit hit) {
+	int next = state.selected;
+	if (down & KEY_RIGHT) next++;
+	if (down & KEY_LEFT) next--;
+	if (down & KEY_DOWN) next += CARD_COLUMNS;
+	if (down & KEY_UP) next -= CARD_COLUMNS;
+	if (next >= 0 && next < state.count && next != state.selected) {
+		state.selected = next;
+		state.panel = PANEL_IDLE;
+		state.message = NULL;
+	}
+
+	const FoundGame* found = &state.games[state.selected];
+	if (((down & KEY_A) || hit.kind == HIT_SEND) && found->game->supported) startJob(JOB_SEND);
+	if ((down & KEY_Y) || hit.kind == HIT_SEND_ALL) startJob(JOB_SEND_ALL);
+	if (((down & KEY_X) || hit.kind == HIT_SIGN_OUT) && state.signedIn[state.selected]) {
+		syncSignOut(found->game->clientId);
+		refresh();
+		finish(PANEL_DONE, "Signed out. The next send asks for a new code.");
+	}
+}
+
+static void togglePick(void) {
+	int i = uiBoxPokemonAt(&state, state.cursor);
+	if (i < 0) return;
+	picked[i] = !picked[i];
+	state.pickedCount += picked[i] ? 1 : -1;
+}
+
+// Boxes: the D-pad or a touch moves the cursor (touching a Pokémon also picks it), L and R
+// change box, A picks, X moves the picked ones to the hub.
+static void useBoxes(u32 down, UiHit hit) {
+	if (!state.boxesLoaded) return;
+
+	if (down & KEY_RIGHT && state.cursor % BOX_COLUMNS < BOX_COLUMNS - 1) state.cursor++;
+	if (down & KEY_LEFT && state.cursor % BOX_COLUMNS > 0) state.cursor--;
+	if (down & KEY_DOWN && state.cursor + BOX_COLUMNS < BOX_SLOTS) state.cursor += BOX_COLUMNS;
+	if (down & KEY_UP && state.cursor >= BOX_COLUMNS) state.cursor -= BOX_COLUMNS;
+	if ((down & KEY_R) || hit.kind == HIT_BOX_NEXT) state.box = (state.box + 1) % BOX_COUNT;
+	if ((down & KEY_L) || hit.kind == HIT_BOX_PREVIOUS) state.box = (state.box + BOX_COUNT - 1) % BOX_COUNT;
+
+	if (hit.kind == HIT_BOX_SLOT) {
+		state.cursor = hit.index;
+		togglePick();
+	} else if (down & KEY_A) {
+		togglePick();
+	}
+
+	if (((down & KEY_X) || hit.kind == HIT_MOVE) && state.pickedCount > 0) {
+		size_t used = 0;
+		withdrawKeys[0] = '\0';
+		for (int i = 0; i < boxCount; i++) {
+			if (picked[i]) used += snprintf(withdrawKeys + used, sizeof(withdrawKeys) - used, "%s%s", used ? "," : "", boxPokemon[i].catchKey);
+		}
+		startJob(JOB_WITHDRAW);
+	}
+}
+
+// Shop: the D-pad or a touch chooses (touching the chosen offer again buys it), A buys after a
+// question.
+static void useShop(u32 down, UiHit hit) {
+	if (!state.shop || shop.count == 0) return;
+
+	if (state.panel == PANEL_CONFIRM) {
+		if ((down & KEY_A) || hit.kind == HIT_BUY) {
 			startJob(JOB_BUY);
-		} else if ((down & KEY_B) || touched == BUTTON_BACK) {
-			state.panel = PANEL_SHOP;
+		} else if ((down & KEY_B) || hit.kind == HIT_CANCEL) {
+			state.panel = PANEL_IDLE;
 		}
 		return;
 	}
@@ -368,47 +478,14 @@ static void useShop(u32 down, UiButton touched) {
 	if (down & KEY_LEFT) next--;
 	if (down & KEY_DOWN) next += SHOP_COLUMNS;
 	if (down & KEY_UP) next -= SHOP_COLUMNS;
-	if (next >= 0 && next < shop.count && next != state.offer) {
-		state.offer = next;
-		state.message = NULL;
+	bool buy = down & KEY_A;
+	if (hit.kind == HIT_OFFER) {
+		buy = hit.index == state.offer;
+		next = hit.index;
 	}
+	if (next >= 0 && next < shop.count) state.offer = next;
 
-	if (((down & KEY_A) || touched == BUTTON_BUY) && shop.count > 0 && !uiShopRefusal(&state)) {
-		state.panel = PANEL_SHOP_CONFIRM;
-	} else if ((down & KEY_B) || touched == BUTTON_BACK) {
-		closeShop();
-	}
-}
-
-// On the box screen: the D-pad moves the cursor, L and R change box, A picks or unpicks, X
-// moves the picked Pokémon to the hub, B goes back.
-static void pickBoxes(u32 down, UiButton touched) {
-	if (down & KEY_RIGHT && state.cursor % BOX_COLUMNS < BOX_COLUMNS - 1) state.cursor++;
-	if (down & KEY_LEFT && state.cursor % BOX_COLUMNS > 0) state.cursor--;
-	if (down & KEY_DOWN && state.cursor + BOX_COLUMNS < BOX_SLOTS) state.cursor += BOX_COLUMNS;
-	if (down & KEY_UP && state.cursor >= BOX_COLUMNS) state.cursor -= BOX_COLUMNS;
-	if (down & KEY_R) state.box = (state.box + 1) % BOX_COUNT;
-	if (down & KEY_L) state.box = (state.box + BOX_COUNT - 1) % BOX_COUNT;
-
-	if (down & KEY_A) {
-		int i = uiBoxPokemonAt(&state, state.cursor);
-		if (i >= 0) {
-			picked[i] = !picked[i];
-			state.pickedCount += picked[i] ? 1 : -1;
-		}
-	}
-
-	if (((down & KEY_X) || touched == BUTTON_MOVE) && state.pickedCount > 0) {
-		size_t used = 0;
-		withdrawKeys[0] = '\0';
-		for (int i = 0; i < boxCount; i++) {
-			if (picked[i]) used += snprintf(withdrawKeys + used, sizeof(withdrawKeys) - used, "%s%s", used ? "," : "", boxPokemon[i].catchKey);
-		}
-		startJob(JOB_WITHDRAW);
-	} else if ((down & KEY_B) || touched == BUTTON_BACK) {
-		state.panel = PANEL_IDLE;
-		state.message = NULL;
-	}
+	if (buy && !uiShopRefusal(&state)) state.panel = PANEL_CONFIRM;
 }
 
 static void stopJob(void) {
@@ -418,42 +495,6 @@ static void stopJob(void) {
 	threadJoin(job.thread, U64_MAX);
 	threadFree(job.thread);
 	job.kind = JOB_NONE;
-}
-
-static void sendSelected(void) {
-	if (state.games[state.selected].game->supported) startJob(JOB_SEND);
-}
-
-static void shopSelected(void) {
-	if (state.games[state.selected].game->supported) startJob(JOB_SHOP);
-}
-
-static void toHubSelected(void) {
-	if (state.games[state.selected].game->sdSavePath) startJob(JOB_BOXES);
-}
-
-static void signOutSelected(void) {
-	const FoundGame* found = &state.games[state.selected];
-	if (!state.signedIn[state.selected]) return;
-
-	syncSignOut(found->game->clientId);
-	refresh();
-	finish(PANEL_DONE, "Signed out. The next send asks for a new code.");
-}
-
-// The D-pad moves through the cards: left and right within a row, up and down between rows.
-static void move(u32 down) {
-	int next = state.selected;
-	if (down & KEY_RIGHT) next++;
-	if (down & KEY_LEFT) next--;
-	if (down & KEY_DOWN) next += CARD_COLUMNS;
-	if (down & KEY_UP) next -= CARD_COLUMNS;
-
-	if (next >= 0 && next < state.count && next != state.selected) {
-		state.selected = next;
-		state.panel = PANEL_IDLE;
-		state.message = NULL;
-	}
 }
 
 int main(void) {
@@ -487,45 +528,39 @@ int main(void) {
 
 		state.tick++;
 		if (job.kind != JOB_NONE) {
-			// While sending, only B (cancel) and START (exit) do anything.
+			// While something runs, only B (cancel) and START (exit) do anything.
 			if (down & KEY_B) syncCancel();
 			followJob();
 		} else if (state.count > 0) {
-			UiButton touched = BUTTON_NONE;
+			UiHit hit = { HIT_NONE, 0 };
 			if (down & KEY_TOUCH) {
 				touchPosition touch;
 				hidTouchRead(&touch);
-				touched = uiButtonAt(&state, touch);
+				hit = uiHitAt(&state, touch);
 			}
+			if (down || hit.kind != HIT_NONE) clearResult();
 
-			if (state.panel == PANEL_BOXES) {
-				pickBoxes(down, touched);
-				uiDraw(&state);
-				continue;
+			if (hit.kind == HIT_TAB && hit.index != (int)state.tab) {
+				openTab((Tab)hit.index);
+			} else if (down & KEY_SELECT) {
+				openTab((Tab)((state.tab + 1) % TAB_COUNT));
+			} else if ((down & KEY_B) && state.tab != TAB_GAMES && state.panel != PANEL_CONFIRM) {
+				openTab(TAB_GAMES);
+			} else if (state.tab == TAB_GAMES) {
+				useGames(down, hit);
+			} else if (state.tab == TAB_BOXES) {
+				useBoxes(down, hit);
+			} else {
+				useShop(down, hit);
 			}
-
-			if (state.shop && (state.panel == PANEL_SHOP || state.panel == PANEL_SHOP_CONFIRM ||
-					state.panel == PANEL_DONE || state.panel == PANEL_FAILED)) {
-				if (state.panel != PANEL_SHOP_CONFIRM) state.panel = PANEL_SHOP;
-				loadNextSprite();
-				useShop(down, touched);
-				uiDraw(&state);
-				continue;
-			}
-
-			move(down);
-			if (down & KEY_SELECT) shopSelected();
-			if ((down & KEY_R) || touched == BUTTON_TO_HUB) toHubSelected();
-			if ((down & KEY_A) || touched == BUTTON_SEND) sendSelected();
-			if ((down & KEY_Y) || touched == BUTTON_SEND_ALL) startJob(JOB_SEND_ALL);
-			if ((down & KEY_X) || touched == BUTTON_SIGN_OUT) signOutSelected();
+			loadNextSprite();
 		}
 
 		uiDraw(&state);
 	}
 
 	stopJob();
-	for (int i = 0; i < MAX_OFFERS; i++) spriteFree(&sprites[i]);
+	freeShop();
 	statusFree();
 	if (state.networkReady) syncExit();
 	freeGames(games, state.count);
