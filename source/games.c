@@ -20,8 +20,8 @@ static const PokemonGame POKEMON_GAMES[] = {
 	{ 0x001B5000, "Pokémon Ultra Sun", "game-pokemon-ultra-sun", true, 0x6CC00 },
 	{ 0x001B5100, "Pokémon Ultra Moon", "game-pokemon-ultra-moon", true, 0x6CC00 },
 	// Native 3DS ports of the GBA games, with the GBA save as a file on the SD card.
-	{ 0x01086500, "Pokémon Twin Embers", "game-firered", true, 0x20000, true, NULL, "sdmc:/3ds/twinembers/twinembers.sav" },
-	{ 0x0E3D5200, "Pokémon Emerald 3DS", "game-pokemon-emerald", true, 0x20000, true, NULL, "sdmc:/3ds/emerald3ds/emerald3ds.sav" },
+	{ 0x01086500, "Pokémon Twin Embers", "game-twin-embers", true, 0x20000, true, NULL, "sdmc:/3ds/twinembers/twinembers.sav" },
+	{ 0x0E3D5200, "Pokémon Emerald 3DS", "game-emerald-3ds", true, 0x20000, true, NULL, "sdmc:/3ds/emerald3ds/emerald3ds.sav" },
 	// GBA Virtual Console titles, checked in this order ("ruby" last, after "sapphire").
 	{ 0, "Pokémon FireRed", "game-firered", true, 0x20000, true, "firered|fire red|vermelho fogo|rojofuego" },
 	{ 0, "Pokémon LeafGreen", "game-leafgreen", true, 0x20000, true, "leafgreen|leaf green|verde folha|verdehoja" },
