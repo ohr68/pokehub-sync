@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "qr.h"
+
 // PokeHub's colours, on a dark background like the console's own menus.
 #define COLOR_BACKGROUND C2D_Color32(0x18, 0x18, 0x1B, 0xFF)
 #define COLOR_CARD C2D_Color32(0x27, 0x27, 0x2A, 0xFF)
@@ -93,6 +95,8 @@ static void cardStatus(const UiState* state, int i, const char** text, u32* colo
 
 // ---- Top screen ----------------------------------------------------------------------------
 
+static void drawSignInTop(const SyncSignInCode* code);
+
 static void drawCard(const UiState* state, int i, float x, float y) {
 	const FoundGame* found = &state->games[i];
 	bool selected = i == state->selected;
@@ -124,6 +128,11 @@ static void drawTop(const UiState* state) {
 	drawText("PokeHub Sync", 12, 6, 0.62f, COLOR_WHITE, 0, 0);
 	drawText("START: exit", TOP_WIDTH - 12, 10, 0.42f, COLOR_WHITE, C2D_AlignRight, 0);
 
+	if (state->panel == PANEL_BUSY && state->signIn) {
+		drawSignInTop(state->signIn);
+		return;
+	}
+
 	if (state->count == 0) {
 		drawText("No Pokémon 3DS game found, on the cartridge or installed.", TOP_WIDTH / 2, 110, 0.5f, COLOR_MUTED, C2D_AlignCenter, 0);
 		return;
@@ -152,13 +161,47 @@ static void drawButton(const char* label, const char* key, float x, float width,
 	drawText(key, x + width / 2, BUTTON_Y + 34, 0.4f, textColor, C2D_AlignCenter, 0);
 }
 
-static void drawSignIn(const SyncSignInCode* code) {
-	drawText("Sign in to PokeHub", 12, 10, 0.6f, COLOR_WHITE, 0, 0);
-	drawText("On the computer running PokeHub, open:", 12, 38, 0.42f, COLOR_MUTED, 0, 0);
-	drawText(code->verificationUri, 12, 56, 0.42f, COLOR_WHITE, 0, BOTTOM_WIDTH - 24);
-	drawText("and enter the code:", 12, 96, 0.42f, COLOR_MUTED, 0, 0);
-	drawText(code->userCode, BOTTOM_WIDTH / 2, 116, 1.0f, COLOR_WHITE, C2D_AlignCenter, 0);
-	drawText("B: cancel", BOTTOM_WIDTH / 2, 214, 0.45f, COLOR_MUTED, C2D_AlignCenter, 0);
+// The QR code for the approval page with the code filled in, made once per code.
+static QrCode qrCode;
+static char qrFor[sizeof(((SyncSignInCode*)0)->verificationUriComplete)];
+static bool hasQrCode;
+
+static void drawQrCode(const SyncSignInCode* code) {
+	if (strcmp(qrFor, code->verificationUriComplete) != 0) {
+		snprintf(qrFor, sizeof(qrFor), "%s", code->verificationUriComplete);
+		hasQrCode = qrEncode(qrFor, &qrCode);
+	}
+	if (!hasQrCode) {
+		drawText("The link is too long for a QR code: type the code instead.", 12, 80, 0.5f, COLOR_MUTED, 0, BOTTOM_WIDTH - 24);
+		return;
+	}
+
+	// Black on white, with the four-module white border readers need.
+	int modules = qrCode.size + 8;
+	int pixel = 200 / modules;
+	if (pixel > 5) pixel = 5;
+	float side = modules * pixel;
+	float left = (BOTTOM_WIDTH - side) / 2, top = 8;
+
+	drawRect(left, top, side, side, C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF));
+	for (int y = 0; y < qrCode.size; y++) {
+		for (int x = 0; x < qrCode.size; x++) {
+			if (qrCode.dark[y][x]) drawRect(left + (x + 4) * pixel, top + (y + 4) * pixel, pixel, pixel, C2D_Color32(0, 0, 0, 0xFF));
+		}
+	}
+}
+
+static void drawSignInTop(const SyncSignInCode* code) {
+	drawText("Sign in to PokeHub", TOP_WIDTH / 2, HEADER_HEIGHT + 14, 0.7f, COLOR_WHITE, C2D_AlignCenter, 0);
+	drawText("Scan the code below with your phone and approve. Or open this page and type the code:",
+		24, HEADER_HEIGHT + 46, 0.45f, COLOR_MUTED, 0, TOP_WIDTH - 48);
+	drawText(code->verificationUri, TOP_WIDTH / 2, HEADER_HEIGHT + 90, 0.45f, COLOR_WHITE, C2D_AlignCenter, 0);
+	drawText(code->userCode, TOP_WIDTH / 2, HEADER_HEIGHT + 118, 1.5f, COLOR_WHITE, C2D_AlignCenter, 0);
+}
+
+static void drawSignInBottom(const SyncSignInCode* code) {
+	drawQrCode(code);
+	drawText("Waiting for you to approve...   B: cancel", BOTTOM_WIDTH / 2, 218, 0.42f, COLOR_MUTED, C2D_AlignCenter, 0);
 }
 
 static void drawBottom(const UiState* state) {
@@ -166,7 +209,7 @@ static void drawBottom(const UiState* state) {
 	C2D_SceneBegin(bottom);
 
 	if (state->panel == PANEL_BUSY && state->signIn) {
-		drawSignIn(state->signIn);
+		drawSignInBottom(state->signIn);
 		return;
 	}
 
